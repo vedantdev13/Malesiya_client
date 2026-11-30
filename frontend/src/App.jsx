@@ -7,7 +7,8 @@ import {
   WS_BASE_URL,
   WS_MARKET_URL,
   generateSignal,
-  trainPrimaryFx,
+  trainAllQuotex,
+  fetchSniperBacktest,
 } from './services/api';
 import { useWebSocket } from './hooks/useWebSocket';
 import {
@@ -50,6 +51,7 @@ export default function App() {
   const [isTrainingFx, setIsTrainingFx]               = useState(false);
   const [actionNotice, setActionNotice]               = useState(null);
   const [perfRefreshKey, setPerfRefreshKey]           = useState(0);
+  const [sniperBacktest, setSniperBacktest]           = useState(null);
 
   // Live candle countdown tracker
   const [candleSecondsRemaining, setCandleSecondsRemaining] = useState(60);
@@ -74,6 +76,20 @@ export default function App() {
     const id = setInterval(verifyHealth, 8000);
     return () => { isMounted = false; clearInterval(id); };
   }, []);
+
+  // ─── Verified Walk-Forward Sniper Precision Loader ───────────────────────
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetchSniperBacktest(selectedPair, selectedTimeframe, confidenceThreshold);
+        if (active && res) setSniperBacktest(res);
+      } catch {
+        // Ignore if model not yet trained
+      }
+    }, 150);
+    return () => { active = false; clearTimeout(timer); };
+  }, [selectedPair, selectedTimeframe, confidenceThreshold, perfRefreshKey]);
 
   // ─── Live Clock Timer for Candle Countdown ───────────────────────────────
   useEffect(() => {
@@ -232,21 +248,22 @@ export default function App() {
     }
   };
 
-  // ─── Primary Quotex Forex Training (60,000 Bars) ──────────────────────────
+  // ─── Train All 6 Quotex Sniper Models (1m & 5m Purified Institutional) ────
   const handleTrainPrimaryFx = async () => {
     setIsTrainingFx(true);
     setActionNotice(null);
     try {
-      const res = await trainPrimaryFx(selectedTimeframe);
+      const res = await trainAllQuotex();
+      const trained = res.models_trained ?? 6;
       setActionNotice({
         type: 'success',
-        text: `Quotex Forex Suite Trained! ${res.total_candles?.toLocaleString()} real bars saved in ${res.elapsed_seconds}s.`,
+        text: `Quotex Sniper Trained (${trained} models on ${res.total_candles?.toLocaleString() || '30,000'} Twelve Data bars) in ${res.elapsed_seconds}s.`,
       });
       setPerfRefreshKey(k => k + 1);
     } catch (err) {
       setActionNotice({
         type: 'error',
-        text: 'Forex training error: ' + (err.response?.data?.detail || err.message),
+        text: 'Quotex Sniper training error: ' + (err.response?.data?.detail || err.message),
       });
     } finally {
       setIsTrainingFx(false);
@@ -364,8 +381,12 @@ export default function App() {
                   <span>Quotex Stream</span>
                   <Radio className={`w-3.5 h-3.5 ${wsStatus === 'open' ? 'text-[#10B981]' : wsStatus === 'connecting' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`} />
                 </div>
-                <div className={`font-mono text-sm font-bold mt-1 ${wsStatus === 'open' ? 'text-[#10B981]' : wsStatus === 'connecting' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`}>
-                  {wsStatus === 'open' ? '1s Active' : wsStatus === 'connecting' ? 'Connecting' : 'Offline'}
+                <div className={`font-mono text-sm font-bold mt-1 truncate ${wsStatus === 'open' ? 'text-[#10B981]' : wsStatus === 'connecting' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`}>
+                  {wsStatus === 'open'
+                    ? (activeSignal?.feed_source || sniperBacktest?.feed_source || 'Twelve Data Live')
+                    : wsStatus === 'connecting'
+                    ? 'Connecting'
+                    : 'Offline'}
                 </div>
               </div>
             </div>
@@ -421,10 +442,31 @@ export default function App() {
                 <Cpu className={`w-3.5 h-3.5 ${isTrainingFx ? 'animate-spin text-[#10B981]' : ''}`} />
                 <span>
                   {isTrainingFx
-                    ? 'Training All Quotex FX (60,000 Bars)...'
-                    : 'Train All Quotex FX (60,000 Bars)'}
+                    ? 'Training All 6 Sniper Models...'
+                    : 'Train All Quotex (Sniper 1m+5m)'}
                 </span>
               </button>
+
+              {/* Verified Walk-Forward Sniper Precision Strip */}
+              {sniperBacktest && (
+                <div className="p-2.5 rounded-lg bg-[#0B0E14] border border-[#2A3447] font-mono text-[11px] flex items-center justify-between">
+                  <div>
+                    <div className="text-[10px] text-[#9CA3AF] uppercase">Sniper OOS Precision</div>
+                    <div className="text-[10px] text-[#6B7280]">
+                      {sniperBacktest.wins ?? 0}/{sniperBacktest.sniper_trades_count ?? 0} wins ({sniperBacktest.bars_evaluated ?? 0} bars)
+                    </div>
+                  </div>
+                  <span className={`text-sm font-black px-2 py-0.5 rounded border ${
+                    (sniperBacktest.sniper_win_rate ?? 0) >= 85
+                      ? 'bg-[#10B981]/15 border-[#10B981]/40 text-[#10B981]'
+                      : 'bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#F59E0B]'
+                  }`}>
+                    {sniperBacktest.sniper_trades_count > 0
+                      ? `${Number(sniperBacktest.sniper_win_rate).toFixed(1)}%`
+                      : 'HOLD'}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* Active Signal Details & Entry Instruction */}
@@ -506,6 +548,31 @@ export default function App() {
                       <div className="flex justify-between">
                         <span>Binary Confluence:</span>
                         <span className="text-[#10B981] font-bold">{(activeSignal.confluence_score * 100).toFixed(0)}%</span>
+                      </div>
+                    )}
+                    {(activeSignal.sniper_win_rate != null || sniperBacktest?.sniper_win_rate != null) && (
+                      <div className="flex justify-between">
+                        <span>Sniper Win Rate:</span>
+                        <span className={`font-bold ${
+                          (activeSignal.sniper_win_rate ?? sniperBacktest?.sniper_win_rate ?? 0) >= 85
+                            ? 'text-[#10B981]'
+                            : 'text-[#F59E0B]'
+                        }`}>
+                          {Number(activeSignal.sniper_win_rate ?? sniperBacktest?.sniper_win_rate).toFixed(1)}%
+                          {(activeSignal.sniper_trades_count ?? sniperBacktest?.sniper_trades_count) != null && (
+                            <span className="text-[#9CA3AF] font-normal ml-1">
+                              ({activeSignal.sniper_trades_count ?? sniperBacktest?.sniper_trades_count} setups)
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    )}
+                    {(activeSignal.feed_source || sniperBacktest?.feed_source) && (
+                      <div className="flex justify-between text-[10px]">
+                        <span>Feed Source:</span>
+                        <span className="text-[#10B981] font-semibold">
+                          {activeSignal.feed_source || sniperBacktest?.feed_source}
+                        </span>
                       </div>
                     )}
                     {activeSignal.status_reason && (

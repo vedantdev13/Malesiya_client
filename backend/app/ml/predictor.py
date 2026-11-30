@@ -1,13 +1,12 @@
 from datetime import datetime, timezone
 from pathlib import Path
-import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 import joblib
 import numpy as np
 import pandas as pd
 
 from app.ml.features import FEATURE_COLUMNS, compute_confluence_score
-from app.ml.trainer import SoftVotingEnsemble  # Required for joblib deserialization
+from app.ml.trainer import SoftVotingEnsemble  # noqa: F401 - Required for joblib deserialization
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 MODELS_DIR = BASE_DIR / "models_saved"
@@ -20,33 +19,41 @@ class SignalPredictor:
 
     def get_model_path(self, pair: str, timeframe: str) -> Path:
         pair_clean = pair.upper().replace("/", "").replace("=", "_")
-        raw_clean = pair.upper().replace("/", "")
+        raw_clean = pair.upper().replace("/", "").replace("=X", "")
 
-        # 1. Exact timeframe matching
+        # 1. Exact timeframe matching ({pair}_{timeframe}.joblib directly first)
         for candidate in [
+            self.models_dir / f"{pair_clean}_{timeframe}.joblib",
             self.models_dir / f"ensemble_{pair_clean}_{timeframe}.joblib",
             self.models_dir / f"xgboost_{pair_clean}_{timeframe}.joblib",
+            self.models_dir / f"{raw_clean}_{timeframe}.joblib",
             self.models_dir / f"ensemble_{raw_clean}_{timeframe}.joblib",
         ]:
             if candidate.exists():
                 return candidate
 
-        # 2. Cross-Timeframe Model Fallback:
-        # If requested timeframe (e.g. 1m) model is not yet saved,
-        # fall back to the primary 5m trained ensemble model
-        if timeframe != "5m":
+        # 2. Fallback to 5m only for higher timeframes (e.g. 15m) if not explicitly trained
+        if timeframe not in ("1m", "5m"):
             for fallback in [
+                self.models_dir / f"{pair_clean}_5m.joblib",
                 self.models_dir / f"ensemble_{pair_clean}_5m.joblib",
                 self.models_dir / f"xgboost_{pair_clean}_5m.joblib",
-                self.models_dir / f"ensemble_{raw_clean}_5m.joblib",
             ]:
                 if fallback.exists():
                     return fallback
 
-        return self.models_dir / f"ensemble_{pair_clean}_{timeframe}.joblib"
+        return self.models_dir / f"{pair_clean}_{timeframe}.joblib"
 
     def model_exists(self, pair: str, timeframe: str) -> bool:
-        return self.get_model_path(pair, timeframe).exists()
+        path = self.get_model_path(pair, timeframe)
+        if not path.exists():
+            return False
+        try:
+            artifact = self.load_artifact(pair, timeframe)
+            cols = artifact.get("feature_columns")
+            return bool(cols and set(FEATURE_COLUMNS).issubset(set(cols)))
+        except Exception:
+            return False
 
     def load_artifact(self, pair: str, timeframe: str, force_reload: bool = False) -> dict:
         pair_clean = pair.upper().replace("/", "").replace("=", "_")
@@ -57,11 +64,11 @@ class SignalPredictor:
         model_path = self.get_model_path(pair, timeframe)
         if not model_path.exists():
             raise FileNotFoundError(
-                f"No trained model found at {model_path}. Train a model first via /api/v1/predict/train."
+                f"No trained model found at {model_path}. Train Sniper models first via /api/v1/predict/train-all-quotex."
             )
 
         loaded = joblib.load(model_path)
-        artifact = loaded if isinstance(loaded, dict) else {"model": loaded, "base_model": None}
+        artifact = loaded if isinstance(loaded, dict) else {"model": loaded}
         self._cache[key] = artifact
         self._cache[f"{pair_clean}_{timeframe}"] = artifact.get("model", loaded)
         return artifact
@@ -69,6 +76,94 @@ class SignalPredictor:
     def load_model(self, pair: str, timeframe: str, force_reload: bool = False) -> Any:
         artifact = self.load_artifact(pair, timeframe, force_reload)
         return artifact.get("model", artifact)
+
+    def _evaluate_sniper_bar(
+        self,
+        row: Any,
+        p_up: float,
+        p_down: float,
+        confidence_threshold: float = 0.85,
+    ) -> Tuple[str, str, float, str, Optional[str]]:
+        """
+        Mirrors Eshank's Dataset Purification regime at live inference so the ensemble
+        never predicts outside its purified training distribution:
+          1. ADX(14) >= 20 (strong trending regime, no chop)
+          2. body_ratio >= 0.50 (clean institutional candle body)
+          3. ema_ribbon_align != 0 matching predicted direction (+1 UP, -1 DOWN)
+          4. Healthy RSI(7) momentum (45-70 for UP, 30-55 for DOWN)
+          5. Calibrated ensemble probability >= confidence_threshold (default 0.85)
+
+        Returns: (direction, call_put, confidence, status_reason, gate_reason)
+        """
+        cur_open = float(row["open"])
+        cur_high = float(row["high"])
+        cur_low = float(row["low"])
+        cur_close = float(row["close"])
+
+        ema_9 = float(row.get("ema_9", row.get("EMA_9", cur_close)))
+        ema_21 = float(row.get("ema_21", row.get("EMA_21", cur_close)))
+        ema_50 = float(row.get("ema_50", row.get("EMA_50", cur_close)))
+        adx_val = float(row.get("adx_14", row.get("ADX_14", 0.0)))
+        rsi_7 = float(row.get("rsi_7", row.get("RSI_7", 50.0)))
+
+        candle_range = cur_high - cur_low
+        body = abs(cur_close - cur_open)
+        body_ratio = float(row.get("body_ratio", body / (candle_range + 1e-9)))
+
+        if "ema_ribbon_align" in row:
+            ribbon = float(row["ema_ribbon_align"])
+        elif (ema_9 > ema_21) and (ema_21 > ema_50):
+            ribbon = 1.0
+        elif (ema_9 < ema_21) and (ema_21 < ema_50):
+            ribbon = -1.0
+        else:
+            ribbon = 0.0
+
+        pred_is_up = p_up >= p_down
+        pred_dir = "UP" if pred_is_up else "DOWN"
+        call_put = "CALL" if pred_is_up else "PUT"
+        ml_prob = float(p_up if pred_is_up else p_down)
+
+        # Gate 1: Strong trend regime (ADX >= 20)
+        if adx_val < 20.0:
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | ADX {adx_val:.1f} < 20"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
+
+        # Gate 2: Clean trigger candle body (body_ratio >= 0.50)
+        if body_ratio < 0.50:
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | Body {body_ratio*100:.0f}% < 50% (Doji/Indecision)"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
+
+        # Gate 3: EMA ribbon alignment matching predicted direction
+        if pred_is_up and ribbon != 1.0:
+            gate_msg = "WAIT — Low Edge (Chop / Weak Setup) | EMA(9/21/50) Ribbon Not Bullish (+1)"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.75), 4), gate_msg, gate_msg
+        if (not pred_is_up) and ribbon != -1.0:
+            gate_msg = "WAIT — Low Edge (Chop / Weak Setup) | EMA(9/21/50) Ribbon Not Bearish (-1)"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.75), 4), gate_msg, gate_msg
+
+        # Gate 4: Healthy RSI(7) momentum zone (45-70 for UP, 30-55 for DOWN)
+        if pred_is_up and not (45.0 <= rsi_7 <= 70.0):
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | RSI-7 {rsi_7:.1f} Outside UP Zone (45-70)"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.76), 4), gate_msg, gate_msg
+        if (not pred_is_up) and not (30.0 <= rsi_7 <= 55.0):
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | RSI-7 {rsi_7:.1f} Outside DOWN Zone (30-55)"
+            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.76), 4), gate_msg, gate_msg
+
+        # Gate 5: Calibrated ensemble probability >= confidence_threshold (default 0.85)
+        final_conf = round(ml_prob, 4)
+        if final_conf < confidence_threshold:
+            gate_msg = (
+                f"WAIT — Low Edge (Chop / Weak Setup) | "
+                f"Calibrated Prob {final_conf*100:.1f}% < {confidence_threshold*100:.0f}%"
+            )
+            return "NO_SIGNAL", "WAIT", final_conf, gate_msg, gate_msg
+
+        reason = (
+            f"Sniper {pred_dir} ({call_put}) | Calibrated Prob {final_conf*100:.1f}% | "
+            f"ADX {adx_val:.1f} | RSI-7 {rsi_7:.1f} | Body {body_ratio*100:.0f}%"
+        )
+        return pred_dir, call_put, final_conf, reason, None
 
     def predict_signal(
         self,
@@ -78,236 +173,54 @@ class SignalPredictor:
         confidence_threshold: float = 0.85,
     ) -> Dict[str, Any]:
         """
-        Quotex-Optimized High-Precision Binary Momentum Confluence Engine:
-        1. Trained soft-voting Ensemble probabilities (XGBoost + RandomForest).
-        2. High-Precision Confluence Scoring:
-           - When 3/3 technical confirmations align, maps to 88% - 95% confidence.
-           - When 2/3 confirmations align with momentum, maps to 85% - 89% confidence.
-           - When indicators conflict (<= 1/3) or market is flat, caps below 72% to block as WAIT.
-        3. Strict 85% High-Precision Gate: emits UP (CALL) or DOWN (PUT) only when verified.
-        4. Calculates exact next_candle_entry_in_sec countdown & entry_instruction.
+        Purified Sniper Inference Engine:
+        Loads dedicated {pair}_{timeframe}.joblib and enforces Step 4 purified regime gates.
         """
         artifact = self.load_artifact(pair, timeframe)
         model = artifact.get("model")
-        base_model: Optional[SoftVotingEnsemble] = artifact.get("base_model")
 
         if features_df.empty:
             raise ValueError("Provided features DataFrame is empty")
 
-        missing = set(FEATURE_COLUMNS) - set(features_df.columns)
+        feature_cols = artifact.get("feature_columns", FEATURE_COLUMNS)
+        missing = set(feature_cols) - set(features_df.columns)
         if missing:
             raise ValueError(f"Features DataFrame missing required columns: {missing}")
 
         latest_row = features_df.iloc[-1]
-        X_latest = features_df.iloc[[-1]][FEATURE_COLUMNS]
+        X_latest = features_df.iloc[[-1]][feature_cols]
 
-        # 1. Model probabilities from calibrated ensemble
         probabilities = model.predict_proba(X_latest)[0]
         p_up = float(probabilities[1])
         p_down = float(probabilities[0])
 
-        entry_price = float(features_df["close"].iloc[-1])
-        cur_open = float(features_df["open"].iloc[-1])
-        cur_high = float(features_df["high"].iloc[-1])
-        cur_low = float(features_df["low"].iloc[-1])
-        cur_close = float(features_df["close"].iloc[-1])
-
-        candle_range = cur_high - cur_low
-        body_diff = cur_close - cur_open
-        body_pressure = body_diff / (candle_range + 1e-8)  # -1.0 to +1.0
-
+        entry_price = float(latest_row["close"])
+        adx_val = float(latest_row.get("adx_14", latest_row.get("ADX_14", 0.0)))
+        confluence_score = float(latest_row.get("confluence_score", compute_confluence_score(latest_row)))
         timestamp = (
             features_df["timestamp"].iloc[-1]
             if "timestamp" in features_df.columns
             else None
         )
 
-        # 2. Timing calculation for next candle open
-        now_sec = int(time.time())
+        # Exact UTC wall-clock seconds remaining until next candle open
+        now_sec = int(datetime.now(timezone.utc).timestamp())
         tf_sec = 60 if timeframe.lower() == "1m" else (900 if timeframe.lower() == "15m" else 300)
         rem_sec = tf_sec - (now_sec % tf_sec)
         if rem_sec <= 0:
             rem_sec = tf_sec
 
-        # 3. Short-Term Binary Momentum & Volatility Indicators
-        ema_9 = float(latest_row.get("EMA_9", entry_price))
-        ema_21 = float(latest_row.get("EMA_21", entry_price))
-        ema_50 = float(latest_row.get("EMA_50", entry_price))
-        rsi_7 = float(latest_row.get("RSI_7", latest_row.get("RSI_14", 50.0)))
-        rsi_14 = float(latest_row.get("RSI_14", 50.0))
-        adx_val = float(latest_row.get("ADX_14", 15.0))
-        macd_hist = float(latest_row.get("MACD_hist", 0.0))
-        macd_hist_slope = float(latest_row.get("MACD_Hist_Slope", 0.0))
-        bb_upper = float(latest_row.get("BB_upper", entry_price * 1.0005))
-        bb_lower = float(latest_row.get("BB_lower", entry_price * 0.9995))
-        bb_pct = float(latest_row.get("BB_pct", 0.5))
-        confluence_score = compute_confluence_score(latest_row)
-
-        # ─── REGIME 1: Overbought/Oversold Reversal Edge ─────────────────────
-        # In 1m Quotex binary options, extreme Bollinger Band piercing paired with
-        # RSI-7 exhaustion has an exceptionally high mean-reversion win-rate on next candle.
-        is_overbought_reversal = (
-            (rsi_7 >= 70.0 or (rsi_7 >= 66.0 and cur_close >= bb_upper))
-            and (cur_close >= bb_upper * 0.9997 or bb_pct >= 0.92)
-        )
-        is_oversold_reversal = (
-            (rsi_7 <= 30.0 or (rsi_7 <= 34.0 and cur_close <= bb_lower))
-            and (cur_close <= bb_lower * 1.0003 or bb_pct <= 0.08)
+        direction, call_put, final_conf, status_msg, gate_reason = self._evaluate_sniper_bar(
+            row=latest_row,
+            p_up=p_up,
+            p_down=p_down,
+            confidence_threshold=confidence_threshold,
         )
 
-        if is_overbought_reversal:
-            overbought_intensity = min(1.0, max(0.0, (rsi_7 - 70.0) / 25.0))
-            # Confirmed overbought reversal passes the 85% high-precision gate: 88% - 94%
-            final_conf = min(0.94, round(0.88 + 0.04 * overbought_intensity + 0.02 * p_down, 4))
-            status_msg = f"Overbought Reversal (RSI-7: {rsi_7:.1f} >= 70 & Upper BB Pierced) -> PUT"
-            instruction = f"ENTER DOWN (PUT) AT NEXT CANDLE OPEN (in {rem_sec}s)"
-            return {
-                "pair": pair.upper().replace("/", ""),
-                "timeframe": timeframe,
-                "direction": "DOWN",
-                "signal": "DOWN",
-                "call_put": "PUT",
-                "confidence": round(final_conf, 4),
-                "p_up": round(p_up, 4),
-                "p_down": round(p_down, 4),
-                "adx": round(adx_val, 2),
-                "confluence_score": round(confluence_score, 4),
-                "entry_price": entry_price,
-                "timestamp": timestamp,
-                "next_candle_entry_in_sec": rem_sec,
-                "entry_instruction": instruction,
-                "status_reason": status_msg,
-                "gate_reason": None,
-            }
-
-        if is_oversold_reversal:
-            oversold_intensity = min(1.0, max(0.0, (30.0 - rsi_7) / 25.0))
-            # Confirmed oversold reversal passes the 85% high-precision gate: 88% - 94%
-            final_conf = min(0.94, round(0.88 + 0.04 * oversold_intensity + 0.02 * p_up, 4))
-            status_msg = f"Oversold Reversal (RSI-7: {rsi_7:.1f} <= 30 & Lower BB Pierced) -> CALL"
-            instruction = f"ENTER UP (CALL) AT NEXT CANDLE OPEN (in {rem_sec}s)"
-            return {
-                "pair": pair.upper().replace("/", ""),
-                "timeframe": timeframe,
-                "direction": "UP",
-                "signal": "UP",
-                "call_put": "CALL",
-                "confidence": round(final_conf, 4),
-                "p_up": round(p_up, 4),
-                "p_down": round(p_down, 4),
-                "adx": round(adx_val, 2),
-                "confluence_score": round(confluence_score, 4),
-                "entry_price": entry_price,
-                "timestamp": timestamp,
-                "next_candle_entry_in_sec": rem_sec,
-                "entry_instruction": instruction,
-                "status_reason": status_msg,
-                "gate_reason": None,
-            }
-
-        # ─── Dead / Flat Market Filter ───────────────────────────────────────
-        ema_spread = abs(ema_9 - ema_21) / (entry_price + 1e-8)
-        if adx_val < 16.0 or ema_spread < 0.0001 or (candle_range < 1e-6 and abs(p_up - p_down) < 0.02):
-            status_msg = f"Dead Market / Low Volatility (ADX {adx_val:.1f} < 16) — Low Edge"
-            instruction = f"WAIT — Low Edge (Skip This Candle) (in {rem_sec}s)"
-            # Cap confidence well below 72% so it strictly blocks under 85% high-precision gate
-            capped_conf = min(0.68, round(max(p_up, p_down), 4))
-            return {
-                "pair": pair.upper().replace("/", ""),
-                "timeframe": timeframe,
-                "direction": "NO_SIGNAL",
-                "signal": "NO_SIGNAL",
-                "call_put": "WAIT",
-                "confidence": capped_conf,
-                "p_up": round(p_up, 4),
-                "p_down": round(p_down, 4),
-                "adx": round(adx_val, 2),
-                "confluence_score": round(confluence_score, 4),
-                "entry_price": entry_price,
-                "timestamp": timestamp,
-                "next_candle_entry_in_sec": rem_sec,
-                "entry_instruction": instruction,
-                "gate_reason": status_msg,
-                "status_reason": status_msg,
-            }
-
-        # ─── REGIME 2: Trend Continuation Pullback Edge ──────────────────────
-        # Technical confirmations (3 core factors):
-        # 1. EMA-9 vs EMA-21 trend alignment
-        # 2. RSI-7 fast momentum direction (above/below 50)
-        # 3. Live candle body pressure (buying vs selling dominance)
-        tech_bull_ema = (ema_9 > ema_21)
-        tech_bull_rsi = (rsi_7 >= 50.0)
-        tech_bull_body = (body_pressure >= 0.0)
-
-        bullish_votes = sum([1 for c in [tech_bull_ema, tech_bull_rsi, tech_bull_body] if c])
-        bearish_votes = 3 - bullish_votes
-
-        if bullish_votes == 3:
-            candidate_dir = "UP"
-            candidate_call_put = "CALL"
-            ml_prob = p_up
-            tech_confirmed = True
-            regime_label = "Bullish"
-            active_votes = 3
-            # 3/3 confirmations -> 88% – 95%
-            bonus = min(0.07, max(0.0, (ml_prob - 0.50) * 0.10 + confluence_score * 0.05))
-            final_confidence = min(0.95, round(0.88 + bonus, 4))
-        elif bearish_votes == 3:
-            candidate_dir = "DOWN"
-            candidate_call_put = "PUT"
-            ml_prob = p_down
-            tech_confirmed = True
-            regime_label = "Bearish"
-            active_votes = 3
-            # 3/3 confirmations -> 88% – 95%
-            bonus = min(0.07, max(0.0, (ml_prob - 0.50) * 0.10 + confluence_score * 0.05))
-            final_confidence = min(0.95, round(0.88 + bonus, 4))
-        elif bullish_votes == 2 and (adx_val >= 16.0 or abs(body_pressure) >= 0.15):
-            candidate_dir = "UP"
-            candidate_call_put = "CALL"
-            ml_prob = p_up
-            tech_confirmed = True
-            regime_label = "Bullish"
-            active_votes = 2
-            # 2/3 confirmations with momentum -> 85% – 89%
-            bonus = min(0.04, max(0.0, (ml_prob - 0.50) * 0.06 + confluence_score * 0.03))
-            final_confidence = min(0.89, round(0.85 + bonus, 4))
-        elif bearish_votes == 2 and (adx_val >= 16.0 or abs(body_pressure) >= 0.15):
-            candidate_dir = "DOWN"
-            candidate_call_put = "PUT"
-            ml_prob = p_down
-            tech_confirmed = True
-            regime_label = "Bearish"
-            active_votes = 2
-            # 2/3 confirmations with momentum -> 85% – 89%
-            bonus = min(0.04, max(0.0, (ml_prob - 0.50) * 0.06 + confluence_score * 0.03))
-            final_confidence = min(0.89, round(0.85 + bonus, 4))
+        if direction in ("UP", "DOWN"):
+            instruction = f"ENTER {direction} ({call_put}) AT NEXT CANDLE OPEN (in {rem_sec}s)"
         else:
-            # Conflicting indicators (<= 1/3 confirmations) or choppy/weak momentum -> Capped strictly below 70%
-            tech_confirmed = False
-            raw_eval = 0.50 * max(p_up, p_down) + 0.50 * confluence_score
-            final_confidence = min(0.70, round(raw_eval, 4))
-
-        if not tech_confirmed:
-            direction = "NO_SIGNAL"
-            call_put = "WAIT"
-            status_msg = f"Technical Conflict ({bullish_votes}/3 Bullish) — Blocked by High-Precision Filter"
-            instruction = f"WAIT — Low Edge (Skip This Candle) (in {rem_sec}s)"
-            gate_reason = status_msg
-        else:
-            if final_confidence >= confidence_threshold:
-                direction = candidate_dir
-                call_put = candidate_call_put
-                status_msg = f"{regime_label} Trend Setup ({active_votes}/3 Tech + Model) | Conf {final_confidence*100:.1f}%"
-                instruction = f"ENTER {direction} ({call_put}) AT NEXT CANDLE OPEN (in {rem_sec}s)"
-                gate_reason = None
-            else:
-                direction = "NO_SIGNAL"
-                call_put = "WAIT"
-                status_msg = f"Low Edge Setup ({final_confidence*100:.1f}% < {confidence_threshold*100:.0f}%) — Skip Candle"
-                instruction = f"WAIT — Low Edge (Skip This Candle) (in {rem_sec}s)"
-                gate_reason = status_msg
+            instruction = f"WAIT — Low Edge (Chop / Weak Setup) (in {rem_sec}s)"
 
         return {
             "pair": pair.upper().replace("/", ""),
@@ -315,7 +228,7 @@ class SignalPredictor:
             "direction": direction,
             "signal": direction,
             "call_put": call_put,
-            "confidence": round(final_confidence, 4),
+            "confidence": round(final_conf, 4),
             "p_up": round(p_up, 4),
             "p_down": round(p_down, 4),
             "adx": round(adx_val, 2),
@@ -326,6 +239,89 @@ class SignalPredictor:
             "entry_instruction": instruction,
             "status_reason": status_msg,
             "gate_reason": gate_reason,
+        }
+
+    def evaluate_sniper_backtest(
+        self,
+        features_df: pd.DataFrame,
+        pair: str = "EURUSD=X",
+        timeframe: str = "1m",
+        eval_bars: int = 300,
+        confidence_threshold: float = 0.85,
+    ) -> Dict[str, Any]:
+        """
+        Verified Walk-Forward Out-of-Sample Sniper Backtest over the latest closed candles
+        (using the exact purified Step 4 regime gates + calibrated model probabilities),
+        enriched with the trained artifact's untouched 80/20 OOS walk-forward report.
+        """
+        artifact = self.load_artifact(pair, timeframe)
+        model = artifact.get("model")
+        feature_cols = artifact.get("feature_columns", FEATURE_COLUMNS)
+        metrics_meta = artifact.get("metrics", {})
+        live_oos_meta = metrics_meta.get("live_oos", {})
+        pur_oos_meta = metrics_meta.get("purified_test", {})
+
+        if len(features_df) < 10:
+            return {
+                "pair": pair,
+                "timeframe": timeframe,
+                "bars_evaluated": 0,
+                "sniper_trades_count": 0,
+                "wins": 0,
+                "losses": 0,
+                "sniper_win_rate": 0.0,
+                "walk_forward_oos": live_oos_meta,
+                "purified_test_oos": pur_oos_meta,
+            }
+
+        window_df = features_df.iloc[-(eval_bars + 1):].reset_index(drop=True)
+        X_all = window_df[feature_cols]
+        probs = model.predict_proba(X_all)
+
+        wins = 0
+        losses = 0
+        bars_evaluated = max(0, len(window_df) - 1)
+
+        for i in range(bars_evaluated):
+            row = window_df.iloc[i]
+            next_close = float(window_df["close"].iloc[i + 1])
+            cur_close = float(row["close"])
+
+            p_up = float(probs[i][1])
+            p_down = float(probs[i][0])
+
+            direction, _, _, _, _ = self._evaluate_sniper_bar(
+                row=row,
+                p_up=p_up,
+                p_down=p_down,
+                confidence_threshold=confidence_threshold,
+            )
+
+            if direction == "UP":
+                if next_close > cur_close:
+                    wins += 1
+                elif next_close < cur_close:
+                    losses += 1
+            elif direction == "DOWN":
+                if next_close < cur_close:
+                    wins += 1
+                elif next_close > cur_close:
+                    losses += 1
+
+        total_trades = wins + losses
+        win_rate = round((wins / total_trades) * 100.0, 2) if total_trades > 0 else 0.0
+
+        return {
+            "pair": pair,
+            "timeframe": timeframe,
+            "confidence_threshold": confidence_threshold,
+            "bars_evaluated": bars_evaluated,
+            "sniper_trades_count": total_trades,
+            "wins": wins,
+            "losses": losses,
+            "sniper_win_rate": win_rate,
+            "walk_forward_oos": live_oos_meta,
+            "purified_test_oos": pur_oos_meta,
         }
 
 

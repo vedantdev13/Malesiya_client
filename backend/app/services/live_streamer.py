@@ -1,7 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
 import logging
-import random
 import time
 from typing import Any, Dict, Optional
 import httpx
@@ -14,11 +13,10 @@ class AssetState:
         self.pair = pair
         self.price = default_price
         self.anchor_price = default_price
+        self.source = "Twelve Data Live"
         self.last_anchor_update = time.time()
-        self.change_24h = 0.0
 
         now_sec = int(time.time())
-        # Active candle buckets for 1m, 5m, 15m
         self.candles: Dict[str, Dict[str, Any]] = {}
         for tf, secs in [("1m", 60), ("5m", 300), ("15m", 900)]:
             bucket_time = now_sec - (now_sec % secs)
@@ -28,19 +26,17 @@ class AssetState:
                 "high": default_price,
                 "low": default_price,
                 "close": default_price,
-                "volume": 10.0,
+                "volume": 0.0,
             }
 
 
 class LiveStreamer:
     """
-    Quotex-Grade Real-Time Forex Market Streamer with Spike Protection:
-    - Dedicated 100% to the 3 Quotex Forex pairs: EURUSD=X, GBPUSD=X, USDJPY=X.
-    - Zero Dummy/Mock Fallbacks: All prices anchored to real live feeds & DB.
-    - Outlier Spike Protection: clamps feed jumps exceeding 0.12% (12 pips).
+    Institutional Real-Time Forex Market Streamer:
+    - Dedicated to EURUSD=X, GBPUSD=X, USDJPY=X.
+    - Primary Source: Twelve Data institutional live quotes (shared 15s cache, 8 req/min safe).
+    - Zero Synthetic Drift: No artificial random walk or fake tick generation.
     - Strict UTC Unix Epoch timestamps for exact bucket synchronization.
-    - Synchronous in-memory lookup for /api/v1/data/live-tick (< 1ms).
-    - WebSocket broadcaster for /ws/market and /ws/live-signals (1s tick).
     """
 
     QUOTEX_PAIRS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
@@ -54,6 +50,10 @@ class LiveStreamer:
     def __init__(self):
         self.states: Dict[str, AssetState] = {}
         self.is_running = False
+        self._last_activity_ts: float = time.time()
+
+    def touch_activity(self) -> None:
+        self._last_activity_ts = time.time()
 
     def normalize_pair(self, pair: str) -> str:
         cleaned = pair.strip().upper().replace("/", "").replace("_OTC", "").replace("OTC", "")
@@ -63,8 +63,41 @@ class LiveStreamer:
             return f"{cleaned}=X"
         return cleaned
 
+    def sync_external_bar(self, pair: str, tf: str, bar: Dict[str, Any]) -> None:
+        """Synchronize AssetState candle & price directly from an institutional OHLC bar (0 API credits)."""
+        norm = self.normalize_pair(pair)
+        if tf not in self.TIMEFRAMES:
+            return
+        bar_time = int(bar["time"])
+        close_p = float(bar["close"])
+        open_p = float(bar["open"])
+        high_p = float(bar["high"])
+        low_p = float(bar["low"])
+        vol = float(bar.get("volume", 0.0) or 0.0)
+
+        if norm not in self.states:
+            self.states[norm] = AssetState(norm, close_p)
+
+        state = self.states[norm]
+        state.anchor_price = close_p
+        state.price = close_p
+        state.last_anchor_update = time.time()
+
+        now_sec = int(datetime.now(timezone.utc).timestamp())
+        secs = self.TIMEFRAMES[tf]
+        cur_bucket = now_sec - (now_sec % secs)
+        if bar_time == cur_bucket:
+            state.candles[tf] = {
+                "time": cur_bucket,
+                "open": open_p,
+                "high": max(high_p, close_p),
+                "low": min(low_p, close_p),
+                "close": close_p,
+                "volume": vol,
+            }
+
     async def _get_db_fallback_price(self, pair: str) -> float:
-        """Retrieve latest genuine closed candle price from DB as anchor fallback."""
+        """Retrieve latest genuine closed candle price from DB as fallback."""
         try:
             from app.core.database import AsyncSessionLocal
             from app.models.schema import Candle
@@ -79,24 +112,57 @@ class LiveStreamer:
             pass
         return 0.0
 
-    async def init_real_quotes(self):
-        """Fetch true real market quotes on boot before streaming begins (zero dummy prices)."""
-        async with httpx.AsyncClient(timeout=4.0) as client:
-            for pair in self.QUOTEX_PAIRS:
-                await self._fetch_yahoo_forex(client, pair)
-            
-            # If any pair is still missing or <= 0, query open.er-api.com fallback
-            missing = [p for p in self.QUOTEX_PAIRS if p not in self.states or self.states[p].price <= 0]
-            if missing:
-                await self._fetch_open_er_forex(client)
+    def _apply_quote(self, pair: str, raw_price: float, source: str) -> None:
+        p = float(raw_price)
+        if p <= 0:
+            return
+        if pair not in self.states:
+            self.states[pair] = AssetState(pair, p)
+            self.states[pair].source = source
+            return
 
-            for pair in self.QUOTEX_PAIRS:
-                if pair not in self.states or self.states[pair].price <= 0:
-                    db_p = await self._get_db_fallback_price(pair)
-                    if db_p > 0:
-                        self.states[pair] = AssetState(pair, db_p)
+        state = self.states[pair]
+        # Authoritative Twelve Data feed should override stale/fallback quotes cleanly without clamping
+        is_authoritative_upgrade = source == "Twelve Data Live" and (
+            state.source != "Twelve Data Live" or (time.time() - state.last_anchor_update) > 90.0
+        )
+        max_jump = 0.0050  # Only guard against corrupt > 0.50% bad ticks on 1s updates
+        if not is_authoritative_upgrade and state.price > 0 and abs(p - state.price) / state.price > max_jump:
+            logger.warning(f"Clamped extreme outlier tick on {pair} ({source}): {p} -> {state.price}")
+            step_dir = 1.0 if p > state.price else -1.0
+            p = state.price + step_dir * (state.price * max_jump)
+
+        state.anchor_price = p
+        state.price = p
+        state.source = source
+        state.last_anchor_update = time.time()
+
+    async def init_real_quotes(self):
+        """Fetch genuine institutional quotes on boot before streaming begins."""
+        from app.services.data_fetcher import data_fetcher
+
+        td_prices = await data_fetcher.fetch_twelvedata_batch_prices()
+        for pair, p in td_prices.items():
+            if p > 0:
+                self._apply_quote(pair, p, "Twelve Data Live")
+
+        missing = [p for p in self.QUOTEX_PAIRS if p not in self.states or self.states[p].price <= 0]
+        if missing:
+            async with httpx.AsyncClient(timeout=4.0) as client:
+                for pair in missing:
+                    await self._fetch_yahoo_forex(client, pair)
+                still_missing = [p for p in self.QUOTEX_PAIRS if p not in self.states or self.states[p].price <= 0]
+                if still_missing:
+                    await self._fetch_open_er_forex(client)
+
+        for pair in self.QUOTEX_PAIRS:
+            if pair not in self.states or self.states[pair].price <= 0:
+                db_p = await self._get_db_fallback_price(pair)
+                if db_p > 0:
+                    self._apply_quote(pair, db_p, "Local DB Cache")
 
     def get_live_tick(self, pair: str, timeframe: str = "1m") -> Optional[Dict[str, Any]]:
+        self.touch_activity()
         norm = self.normalize_pair(pair)
         state = self.states.get(norm)
         if not state:
@@ -106,6 +172,9 @@ class LiveStreamer:
         if tf not in state.candles:
             tf = "1m"
 
+        now_sec = int(datetime.now(timezone.utc).timestamp())
+        self._update_candle_buckets(state, now_sec)
+
         c = state.candles[tf]
         dec = 3 if norm.endswith("JPY=X") else 5
 
@@ -113,6 +182,7 @@ class LiveStreamer:
             "status": "success",
             "pair": norm,
             "timeframe": tf,
+            "source": state.source,
             "price": round(state.price, dec),
             "candle": {
                 "time": c["time"],
@@ -126,7 +196,7 @@ class LiveStreamer:
         }
 
     async def _fetch_yahoo_forex(self, client: httpx.AsyncClient, pair: str):
-        """Fetch latest genuine Forex quote from Yahoo Finance with Outlier Spike Clamp."""
+        """Fallback Yahoo quote sync (only when Twelve Data is unavailable)."""
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{pair}?interval=1m&range=1d"
         headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
         try:
@@ -135,93 +205,68 @@ class LiveStreamer:
                 data = resp.json()
                 result = data.get("chart", {}).get("result", [])
                 if result:
-                    res = result[0]
-                    meta = res.get("meta", {})
+                    meta = result[0].get("meta", {})
                     reg_price = meta.get("regularMarketPrice")
                     if reg_price is not None:
-                        p = float(reg_price)
-                        is_jpy = "JPY" in pair
-
-                        if pair not in self.states:
-                            self.states[pair] = AssetState(pair, p)
-
-                        state = self.states[pair]
-                        # Outlier spike filter: clamp jumps exceeding 0.12% (0.18% on JPY)
-                        max_jump = 0.0018 if is_jpy else 0.0012
-                        if state.price > 0 and abs(p - state.price) / state.price > max_jump:
-                            logger.warning(f"Clamped outlier price spike on {pair}: {p} -> {state.price}")
-                            step_dir = 1.0 if p > state.price else -1.0
-                            p = state.price + step_dir * (state.price * max_jump)
-
-                        state.anchor_price = p
-                        state.price = p
-                        state.last_anchor_update = time.time()
+                        self._apply_quote(pair, float(reg_price), "Yahoo Finance Fallback")
         except Exception as e:
             logger.debug(f"Yahoo forex quote sync error for {pair}: {e}")
 
     async def _fetch_open_er_forex(self, client: httpx.AsyncClient):
-        """Fallback to open.er-api.com for real-time FX spot quotes when Yahoo is slow or rate-limited."""
+        """Fallback open.er-api.com spot quote sync."""
         url = "https://open.er-api.com/v6/latest/USD"
         try:
             resp = await client.get(url, timeout=3.5)
             if resp.status_code == 200:
-                data = resp.json()
-                rates = data.get("rates", {})
+                rates = resp.json().get("rates", {})
                 if rates:
-                    pairs_map = {}
                     if "EUR" in rates and float(rates["EUR"]) > 0:
-                        pairs_map["EURUSD=X"] = 1.0 / float(rates["EUR"])
+                        self._apply_quote("EURUSD=X", 1.0 / float(rates["EUR"]), "ER-API Fallback")
                     if "GBP" in rates and float(rates["GBP"]) > 0:
-                        pairs_map["GBPUSD=X"] = 1.0 / float(rates["GBP"])
+                        self._apply_quote("GBPUSD=X", 1.0 / float(rates["GBP"]), "ER-API Fallback")
                     if "JPY" in rates and float(rates["JPY"]) > 0:
-                        pairs_map["USDJPY=X"] = float(rates["JPY"])
-
-                    for pair, raw_p in pairs_map.items():
-                        is_jpy = "JPY" in pair
-                        if pair not in self.states:
-                            self.states[pair] = AssetState(pair, raw_p)
-                        state = self.states[pair]
-                        max_jump = 0.0018 if is_jpy else 0.0012
-                        p = raw_p
-                        if state.price > 0 and abs(p - state.price) / state.price > max_jump:
-                            step_dir = 1.0 if p > state.price else -1.0
-                            p = state.price + step_dir * (state.price * max_jump)
-                        state.anchor_price = p
-                        if abs(state.price - p) > (0.05 if is_jpy else 0.0003):
-                            state.price = p
-                        state.last_anchor_update = time.time()
+                        self._apply_quote("USDJPY=X", float(rates["JPY"]), "ER-API Fallback")
         except Exception as e:
             logger.debug(f"Open.er-api fallback sync error: {e}")
 
     async def _sync_external_anchors(self):
-        """Background loop updating real quotes every 2.5 seconds with open.er-api fallback."""
+        """
+        Sync institutional FX quotes while strictly respecting Twelve Data free-tier rate limits
+        (8 req/min, 800 req/day). Only refreshes Twelve Data batch quotes when clients are active.
+        """
+        from app.api.websockets import market_ws_manager
+        from app.services.data_fetcher import data_fetcher
+
         async with httpx.AsyncClient() as client:
             while self.is_running:
                 try:
-                    fx_tasks = [
-                        self._fetch_yahoo_forex(client, fx_pair)
-                        for fx_pair in ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
-                    ]
-                    await asyncio.gather(*fx_tasks, return_exceptions=True)
+                    has_ws_clients = len(market_ws_manager.active_connections) > 0
+                    recently_active = (time.time() - self._last_activity_ts) < 60.0
 
-                    # If any pair anchor hasn't updated in > 8s, query open.er-api.com
-                    now_ts = time.time()
-                    stale = any((now_ts - s.last_anchor_update) > 8.0 for s in self.states.values())
-                    if stale:
-                        await self._fetch_open_er_forex(client)
+                    if has_ws_clients or recently_active:
+                        td_prices = await data_fetcher.fetch_twelvedata_batch_prices()
+                        if td_prices:
+                            for pair, p in td_prices.items():
+                                if p > 0:
+                                    self._apply_quote(pair, p, "Twelve Data Live")
+                        else:
+                            # Fallback only if Twelve Data failed / rate-limited
+                            await asyncio.gather(
+                                *[self._fetch_yahoo_forex(client, fx) for fx in self.QUOTEX_PAIRS],
+                                return_exceptions=True,
+                            )
                 except Exception as e:
                     logger.debug(f"Anchor sync loop error: {e}")
 
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(20.0)
 
     def _update_candle_buckets(self, state: AssetState, now_sec: int):
-        """Update active candles across timeframes (1m, 5m, 15m) and handle roll-overs cleanly."""
+        """Update active candles across 1m, 5m, 15m strictly from genuine live price (zero drift)."""
         for tf, secs in self.TIMEFRAMES.items():
             bucket_time = now_sec - (now_sec % secs)
             c = state.candles.get(tf)
 
             if not c or c["time"] != bucket_time:
-                # Candle rollover: spawn brand new candle at new bucket boundary
                 prev_close = c["close"] if c else state.price
                 state.candles[tf] = {
                     "time": bucket_time,
@@ -229,20 +274,18 @@ class LiveStreamer:
                     "high": max(prev_close, state.price),
                     "low": min(prev_close, state.price),
                     "close": state.price,
-                    "volume": 10.0,
+                    "volume": 0.0,
                 }
             else:
-                # Update current active candle in-place
                 c["high"] = max(c["high"], state.price)
                 c["low"] = min(c["low"], state.price)
                 c["close"] = state.price
-                c["volume"] = round(c["volume"] + 0.5, 2)
 
     async def _streaming_loop(self):
-        """Main 1-second live streaming & broadcasting loop."""
+        """Main 1-second live broadcasting loop (zero synthetic drift)."""
         from app.api.websockets import market_ws_manager, ws_manager
 
-        logger.info("Started Quotex-Grade Live Forex Streamer (1s tick).")
+        logger.info("Started Institutional Live Forex Streamer (Twelve Data Primary, Zero Synthetic Drift).")
 
         while self.is_running:
             t0 = time.time()
@@ -251,26 +294,13 @@ class LiveStreamer:
             ticks_payload: Dict[str, Any] = {}
 
             for pair, state in self.states.items():
-                is_jpy = "JPY" in pair
-                # Micro-pip tick engine anchored tightly to real market quote (mean-reverting)
-                revert_drift = (state.anchor_price - state.price) * 0.25
-                if is_jpy:
-                    step = random.choice([-0.005, -0.002, -0.001, 0.001, 0.002, 0.005]) + revert_drift
-                    new_p = round(state.price + step, 3)
-                    if abs(new_p - state.anchor_price) <= 0.035:
-                        state.price = new_p
-                else:
-                    step = random.choice([-0.00003, -0.00001, -0.000005, 0.000005, 0.00001, 0.00003]) + revert_drift
-                    new_p = round(state.price + step, 5)
-                    if abs(new_p - state.anchor_price) <= 0.00015:
-                        state.price = new_p
-
                 self._update_candle_buckets(state, now_sec)
 
                 dec = 3 if "JPY" in pair else 5
                 ticks_payload[pair] = {
                     "price": round(state.price, dec),
                     "anchor": round(state.anchor_price, dec),
+                    "source": state.source,
                     "candles": {
                         tf: {
                             "time": c["time"],

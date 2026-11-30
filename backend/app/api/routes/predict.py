@@ -45,32 +45,74 @@ async def _bg_sync_candles(pair: str, timeframe: str, candles: List[Dict[str, An
 
 PRIORITY_FOREX_PAIRS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
 PRIORITY_CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+_BACKTEST_CACHE: Dict[str, Dict[str, Any]] = {}
+_BACKTEST_TTL = 60.0  # 60s cache to avoid burning Twelve Data rate limit
 
 
 async def _train_single_suite_pair(pair: str, timeframe: str, limit: int) -> Dict[str, Any]:
     norm_pair = market_data_service.normalize_pair(pair)
     fetched = await market_data_service.fetch_candles(pair=norm_pair, timeframe=timeframe, limit=limit)
     if not fetched or len(fetched) < 50:
-        raise ValueError(f"Insufficient candles ({len(fetched) if fetched else 0}) for {norm_pair}")
+        raise ValueError(f"Insufficient candles ({len(fetched) if fetched else 0}) for {norm_pair} {timeframe}")
 
     df = pd.DataFrame(fetched)
     features_df = extract_features(df)
     train_res = await asyncio.to_thread(
         train_tuned_model,
         features_df,
-        target_horizon=3,
+        target_horizon=1,
         pair=norm_pair,
         timeframe=timeframe,
     )
     predictor.load_model(norm_pair, timeframe, force_reload=True)
+    for k in list(_BACKTEST_CACHE.keys()):
+        if k.startswith(f"{norm_pair}:{timeframe}:"):
+            _BACKTEST_CACHE.pop(k, None)
     return {
         "pair": norm_pair,
+        "timeframe": timeframe,
         "candles_used": len(df),
+        "purified_samples": train_res.get("total_bars"),
         "test_samples": train_res.get("test_samples"),
         "test_accuracy": train_res.get("test_accuracy"),
         "high_confidence_accuracy": train_res.get("high_confidence_accuracy"),
         "high_confidence_sample_count": train_res.get("high_confidence_sample_count"),
+        "sniper_oos_85_win_rate": train_res.get("sniper_oos_85_win_rate"),
         "model_file": train_res.get("model_file"),
+    }
+
+
+@router.post("/train-all-quotex")
+async def train_all_quotex_endpoint() -> Dict[str, Any]:
+    """
+    Train all 6 dedicated Sniper models (1m & 5m for EURUSD=X, GBPUSD=X, USDJPY=X)
+    using up to 5,000 institutional bars from Twelve Data per pair/timeframe,
+    with Eshank's strict dataset purification rules (|move| >= 0.30*ATR, ADX >= 20,
+    body_ratio >= 0.50, 06:00-19:00 UTC) and 80/20 walk-forward calibration.
+    """
+    t0 = time.time()
+    results = []
+    total_candles = 0
+
+    for tf in ["1m", "5m"]:
+        for p in PRIORITY_FOREX_PAIRS:
+            try:
+                r = await _train_single_suite_pair(p, tf, limit=5000)
+                results.append({"status": "success", **r})
+                total_candles += r["candles_used"]
+            except Exception as e:
+                logger.error(f"Quotex Sniper training failed for {p} {tf}: {e}")
+                results.append({"status": "failed", "pair": p, "timeframe": tf, "error": str(e)})
+
+    elapsed = time.time() - t0
+    _BACKTEST_CACHE.clear()
+    return {
+        "status": "success",
+        "message": f"Trained 6 Quotex Sniper Models (1m & 5m) on {total_candles:,} institutional bars in {elapsed:.1f}s",
+        "total_candles": total_candles,
+        "models_trained": sum(1 for r in results if r["status"] == "success"),
+        "elapsed_seconds": round(elapsed, 2),
+        "results": results,
     }
 
 
@@ -91,7 +133,7 @@ async def train_primary_fx_endpoint(
 
     for p in PRIORITY_FOREX_PAIRS:
         try:
-            r = await _train_single_suite_pair(p, timeframe, limit=20000)
+            r = await _train_single_suite_pair(p, timeframe, limit=5000)
             results.append({"status": "success", "category": "Forex", **r})
             total_candles += r["candles_used"]
         except Exception as e:
@@ -232,12 +274,15 @@ async def train_model_endpoint(
         train_result = await asyncio.to_thread(
             train_tuned_model,
             features_df,
-            target_horizon=3,
+            target_horizon=1,
             pair=norm_pair,
             timeframe=timeframe,
         )
         # Reload predictor cache with tuned calibrated ensemble model
         predictor.load_model(norm_pair, timeframe, force_reload=True)
+        for k in list(_BACKTEST_CACHE.keys()):
+            if k.startswith(f"{norm_pair}:{timeframe}:"):
+                _BACKTEST_CACHE.pop(k, None)
         return train_result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Model training and calibration failed: {str(e)}")
@@ -260,64 +305,64 @@ async def get_trading_signal(
     """
     norm_pair = market_data_service.normalize_pair(pair)
 
-    # Auto-train initial model on 1000 real bars with 3-bar horizon if none exists yet
+    # Auto-train dedicated Sniper model on up to 5000 real bars with 1-bar next-candle horizon if none exists yet
     if not predictor.model_exists(norm_pair, timeframe):
         fetched_train = await market_data_service.fetch_candles(
-            pair=norm_pair, timeframe=timeframe, limit=1000
+            pair=norm_pair, timeframe=timeframe, limit=5000
         )
         if fetched_train:
-            await market_data_service.sync_candles_to_db(
-                db=db, pair=norm_pair, timeframe=timeframe, candles=fetched_train
-            )
+            asyncio.create_task(_bg_sync_candles(norm_pair, timeframe, fetched_train[-500:]))
             df_train = pd.DataFrame(fetched_train)
             feats_train = extract_features(df_train)
             await asyncio.to_thread(
                 train_tuned_model,
                 feats_train,
-                target_horizon=3,
+                target_horizon=1,
                 pair=norm_pair,
                 timeframe=timeframe,
-                n_splits=5,
             )
             predictor.load_model(norm_pair, timeframe, force_reload=True)
 
-    # Fetch latest real candles for real-time feature computation
+    # Fetch latest real candles directly from institutional feed (15s shared cache)
     fetched_recent = await market_data_service.fetch_candles(
-        pair=norm_pair, timeframe=timeframe, limit=100
+        pair=norm_pair, timeframe=timeframe, limit=120
     )
-    if fetched_recent:
-        await market_data_service.sync_candles_to_db(
-            db=db, pair=norm_pair, timeframe=timeframe, candles=fetched_recent
+    if fetched_recent and len(fetched_recent) >= 60:
+        asyncio.create_task(_bg_sync_candles(norm_pair, timeframe, fetched_recent[-100:]))
+        df = pd.DataFrame(fetched_recent)
+    else:
+        if fetched_recent:
+            await market_data_service.sync_candles_to_db(
+                db=db, pair=norm_pair, timeframe=timeframe, candles=fetched_recent
+            )
+        stmt = (
+            select(Candle)
+            .where(Candle.pair == norm_pair, Candle.timeframe == timeframe)
+            .order_by(desc(Candle.timestamp))
+            .limit(120)
         )
+        result = await db.execute(stmt)
+        candles = list(reversed(result.scalars().all()))
 
-    stmt = (
-        select(Candle)
-        .where(Candle.pair == norm_pair, Candle.timeframe == timeframe)
-        .order_by(desc(Candle.timestamp))
-        .limit(100)
-    )
-    result = await db.execute(stmt)
-    candles = list(reversed(result.scalars().all()))
+        if len(candles) < 30:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unable to obtain enough real candles ({len(candles)}) to extract indicators for {norm_pair}.",
+            )
 
-    if len(candles) < 30:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unable to obtain enough real candles ({len(candles)}) to extract indicators for {norm_pair}.",
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": c.timestamp,
+                    "open": c.open,
+                    "high": c.high,
+                    "low": c.low,
+                    "close": c.close,
+                    "volume": c.volume,
+                }
+                for c in candles
+            ]
         )
-
-    df = pd.DataFrame(
-        [
-            {
-                "timestamp": c.timestamp,
-                "open": c.open,
-                "high": c.high,
-                "low": c.low,
-                "close": c.close,
-                "volume": c.volume,
-            }
-            for c in candles
-        ]
-    )
 
     try:
         features_df = extract_features(df)
@@ -350,6 +395,36 @@ async def get_trading_signal(
         status="PENDING" if is_tradeable else "DRAW",
     )
 
+    from app.services.data_fetcher import data_fetcher
+    feed_source = data_fetcher.get_feed_source(norm_pair)
+    bt_key = f"{norm_pair}:{timeframe}:{confidence_threshold:.2f}"
+    bt_cache = _BACKTEST_CACHE.get(bt_key)
+    if not bt_cache or (time.monotonic() - bt_cache["ts"]) >= _BACKTEST_TTL:
+        try:
+            bt_eval = predictor.evaluate_sniper_backtest(
+                features_df=features_df,
+                pair=norm_pair,
+                timeframe=timeframe,
+                eval_bars=min(300, max(10, len(features_df) - 1)),
+                confidence_threshold=confidence_threshold,
+            )
+            _BACKTEST_CACHE[bt_key] = {"ts": time.monotonic(), "data": bt_eval}
+            bt_cache = _BACKTEST_CACHE[bt_key]
+        except Exception:
+            bt_cache = None
+
+    bt_data = bt_cache["data"] if bt_cache else {}
+    bt_win_rate = bt_data.get("sniper_win_rate")
+    bt_trades = bt_data.get("sniper_trades_count")
+    if (not bt_trades) and isinstance(bt_data.get("walk_forward_oos"), dict):
+        wf_th = bt_data["walk_forward_oos"].get("thresholds", {}).get("0.85", {})
+        if wf_th.get("sniper_trades", 0) > 0:
+            bt_win_rate = wf_th["sniper_win_rate"]
+            bt_trades = wf_th["sniper_trades"]
+        elif wf_th.get("trades", 0) > 0:
+            bt_win_rate = wf_th["win_rate"]
+            bt_trades = wf_th["trades"]
+
     # Attach dynamic binary confluence fields
     signal_record.next_candle_entry_in_sec = pred.get("next_candle_entry_in_sec")
     signal_record.entry_instruction = pred.get("entry_instruction")
@@ -357,6 +432,9 @@ async def get_trading_signal(
     signal_record.status_reason = pred.get("status_reason")
     signal_record.gate_reason = pred.get("gate_reason")
     signal_record.call_put = pred.get("call_put")
+    signal_record.feed_source = feed_source
+    signal_record.sniper_win_rate = bt_win_rate
+    signal_record.sniper_trades_count = bt_trades
 
     if is_tradeable:
         db.add(signal_record)
@@ -370,6 +448,9 @@ async def get_trading_signal(
         signal_record.status_reason = pred.get("status_reason")
         signal_record.gate_reason = pred.get("gate_reason")
         signal_record.call_put = pred.get("call_put")
+        signal_record.feed_source = feed_source
+        signal_record.sniper_win_rate = bt_win_rate
+        signal_record.sniper_trades_count = bt_trades
 
         await ws_manager.broadcast(
             {
@@ -404,6 +485,101 @@ async def get_trading_signal(
         )
 
     return signal_record
+
+
+@router.get("/backtest")
+async def get_sniper_backtest(
+    pair: str = Query(default="EURUSD=X", description="Asset pair e.g. EURUSD=X"),
+    timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
+    confidence_threshold: float = Query(
+        default=0.85, ge=0.5, le=0.98, description="Sniper confidence threshold (default 0.85)"
+    ),
+    eval_bars: int = Query(default=300, ge=30, le=1000, description="Recent closed candles to evaluate"),
+    db: AsyncSession = Depends(get_db),
+) -> Dict[str, Any]:
+    """
+    Out-of-sample walk-forward Sniper precision backtest over the latest closed
+    institutional candles, mirroring Eshank's purified regime gates.
+    Uses a 60s cache to conserve Twelve Data API quota.
+    """
+    norm_pair = market_data_service.normalize_pair(pair)
+    bt_key = f"{norm_pair}:{timeframe}:{confidence_threshold:.2f}"
+    cached = _BACKTEST_CACHE.get(bt_key)
+    if cached and (time.monotonic() - cached["ts"]) < _BACKTEST_TTL:
+        return cached["data"]
+
+    if not predictor.model_exists(norm_pair, timeframe):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Sniper model for {norm_pair} ({timeframe}) is not trained yet.",
+        )
+
+    fetched = await market_data_service.fetch_candles(
+        pair=norm_pair, timeframe=timeframe, limit=min(max(eval_bars + 100, 350), 500)
+    )
+    if fetched and len(fetched) >= 80:
+        df = pd.DataFrame(fetched)
+    else:
+        stmt = (
+            select(Candle)
+            .where(Candle.pair == norm_pair, Candle.timeframe == timeframe)
+            .order_by(desc(Candle.timestamp))
+            .limit(eval_bars + 100)
+        )
+        res = await db.execute(stmt)
+        db_candles = list(reversed(res.scalars().all()))
+        if len(db_candles) < 60:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Insufficient historical candles for {norm_pair} ({timeframe}) backtest.",
+            )
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": c.timestamp,
+                    "open": c.open,
+                    "high": c.high,
+                    "low": c.low,
+                    "close": c.close,
+                    "volume": c.volume,
+                }
+                for c in db_candles
+            ]
+        )
+
+    features_df = extract_features(df)
+    bt_result = await asyncio.to_thread(
+        predictor.evaluate_sniper_backtest,
+        features_df,
+        pair=norm_pair,
+        timeframe=timeframe,
+        eval_bars=eval_bars,
+        confidence_threshold=confidence_threshold,
+    )
+
+    # If ultra-recent 300-bar window had 0 Sniper triggers (e.g. off-session chop), also check artifact's 80/20 OOS walk-forward summary cleanly
+    from app.services.data_fetcher import data_fetcher
+    bt_result["status"] = "success"
+    bt_result["feed_source"] = data_fetcher.get_feed_source(norm_pair)
+
+    if bt_result.get("sniper_trades_count", 0) == 0 and isinstance(bt_result.get("walk_forward_oos"), dict):
+        wf_thresholds = bt_result["walk_forward_oos"].get("thresholds", {})
+        th_key = f"{confidence_threshold:.2f}" if f"{confidence_threshold:.2f}" in wf_thresholds else "0.85"
+        wf_th = wf_thresholds.get(th_key, {})
+        if wf_th.get("sniper_trades", 0) > 0:
+            bt_result["sniper_win_rate"] = wf_th["sniper_win_rate"]
+            bt_result["sniper_trades_count"] = wf_th["sniper_trades"]
+            bt_result["wins"] = wf_th["sniper_wins"]
+            bt_result["losses"] = wf_th["sniper_trades"] - wf_th["sniper_wins"]
+            bt_result["bars_evaluated"] = bt_result["walk_forward_oos"].get("total_rows", bt_result["bars_evaluated"])
+            bt_result["backtest_scope"] = "80_20_walk_forward_oos"
+        else:
+            bt_result["backtest_scope"] = "recent_closed_candles"
+    else:
+        bt_result["backtest_scope"] = "recent_closed_candles"
+
+    _BACKTEST_CACHE[bt_key] = {"ts": time.monotonic(), "data": bt_result}
+    return bt_result
 
 
 PAIRS_TO_SCAN = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]

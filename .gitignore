@@ -4,6 +4,9 @@ venv/
 .venv/
 env/
 .env
+backend/.env
+backend/.env.*
+!backend/.env.example
 *.db
 *.sqlite3
 node_modules/

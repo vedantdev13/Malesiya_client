@@ -66,6 +66,18 @@ export const trainPrimaryFx = async (timeframe = '5m') => {
   return response.data;
 };
 
+export const trainAllQuotex = async () => {
+  const response = await api.post('/predict/train-all-quotex', null, { timeout: 300000 });
+  return response.data;
+};
+
+export const fetchSniperBacktest = async (pair = 'EURUSD=X', timeframe = '1m', confidenceThreshold = 0.85) => {
+  const response = await api.get('/predict/backtest', {
+    params: { pair, timeframe, confidence_threshold: confidenceThreshold },
+  });
+  return response.data;
+};
+
 export const generateSignal = async (pair = 'EURUSD=X', timeframe = '1m', confidenceThreshold = 0.85) => {
   const response = await api.get('/predict/signal', {
     params: { pair, timeframe, confidence_threshold: confidenceThreshold },

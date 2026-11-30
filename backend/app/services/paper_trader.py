@@ -36,16 +36,15 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 ENABLED_PAIRS: List[Dict[str, str]] = [
-    {"pair": "BTCUSDT",  "timeframe": "5m"},
-    {"pair": "ETHUSDT",  "timeframe": "5m"},
     {"pair": "EURUSD=X", "timeframe": "5m"},
     {"pair": "GBPUSD=X", "timeframe": "5m"},
+    {"pair": "USDJPY=X", "timeframe": "5m"},
 ]
 
 POLL_INTERVAL_SECONDS: int = 60          # Check for new candles every 60s
-CONFIDENCE_THRESHOLD: float = 0.82       # Strict 82% confidence filter
-MIN_CANDLES_FOR_INFERENCE: int = 30
-TRAINING_CANDLE_LIMIT: int = 1000
+CONFIDENCE_THRESHOLD: float = 0.85       # Strict 85% Sniper confidence filter
+MIN_CANDLES_FOR_INFERENCE: int = 60
+TRAINING_CANDLE_LIMIT: int = 5000
 
 TIMEFRAME_SECONDS: Dict[str, int] = {
     "1m": 60, "3m": 180, "5m": 300, "15m": 900,
@@ -266,10 +265,9 @@ class PaperTradingEngine:
             result = await asyncio.to_thread(
                 train_tuned_model,
                 features_df,
-                target_horizon=3,
+                target_horizon=1,
                 pair=norm_pair,
                 timeframe=timeframe,
-                n_splits=5,
             )
             predictor.load_model(norm_pair, timeframe, force_reload=True)
             logger.info(
@@ -284,10 +282,10 @@ class PaperTradingEngine:
     async def _persist_signal(
         self, db: AsyncSession, pred: Dict[str, Any], norm_pair: str, timeframe: str
     ) -> Signal:
-        # Align with 3-bar directional horizon
+        # Align with 1-bar Sniper binary expiry
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         step_secs = TIMEFRAME_SECONDS.get(timeframe.lower(), 300)
-        expiry_utc = now_utc + timedelta(seconds=3 * step_secs)
+        expiry_utc = now_utc + timedelta(seconds=step_secs)
 
         signal = Signal(
             id=str(uuid.uuid4()),

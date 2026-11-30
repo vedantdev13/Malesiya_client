@@ -49,6 +49,9 @@ class SignalBase(BaseModel):
     status_reason: Optional[str] = None
     gate_reason: Optional[str] = None
     call_put: Optional[str] = None
+    feed_source: Optional[str] = None
+    sniper_win_rate: Optional[float] = None
+    sniper_trades_count: Optional[int] = None
 
 
 class SignalCreate(BaseModel):

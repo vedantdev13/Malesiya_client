@@ -35,10 +35,12 @@ async def fetch_market_data(
         db=db, pair=norm_pair, timeframe=timeframe, candles=candles
     )
 
+    from app.services.data_fetcher import data_fetcher
     return {
         "status": "success",
         "pair": norm_pair,
         "timeframe": timeframe,
+        "feed_source": data_fetcher.get_feed_source(norm_pair),
         "fetched_count": len(candles),
         "newly_stored_count": new_saved,
         "candles": [
