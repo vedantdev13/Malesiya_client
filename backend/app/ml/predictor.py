@@ -82,16 +82,16 @@ class SignalPredictor:
         row: Any,
         p_up: float,
         p_down: float,
-        confidence_threshold: float = 0.85,
+        confidence_threshold: float = 0.75,
     ) -> Tuple[str, str, float, str, Optional[str]]:
         """
         Mirrors Eshank's Dataset Purification regime at live inference so the ensemble
         never predicts outside its purified training distribution:
-          1. ADX(14) >= 20 (strong trending regime, no chop)
-          2. body_ratio >= 0.50 (clean institutional candle body)
+          1. ADX(14) >= 14 (steady trend regime, no dead chop)
+          2. body_ratio >= 0.40 (clean directional candle body)
           3. ema_ribbon_align != 0 matching predicted direction (+1 UP, -1 DOWN)
           4. Healthy RSI(7) momentum (45-70 for UP, 30-55 for DOWN)
-          5. Calibrated ensemble probability >= confidence_threshold (default 0.85)
+          5. Calibrated ensemble probability >= confidence_threshold (default 0.75)
 
         Returns: (direction, call_put, confidence, status_reason, gate_reason)
         """
@@ -124,14 +124,14 @@ class SignalPredictor:
         call_put = "CALL" if pred_is_up else "PUT"
         ml_prob = float(p_up if pred_is_up else p_down)
 
-        # Gate 1: Strong trend regime (ADX >= 20)
-        if adx_val < 20.0:
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | ADX {adx_val:.1f} < 20"
+        # Gate 1: Steady trend regime (ADX >= 14)
+        if adx_val < 14.0:
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | ADX {adx_val:.1f} < 14"
             return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
 
-        # Gate 2: Clean trigger candle body (body_ratio >= 0.50)
-        if body_ratio < 0.50:
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | Body {body_ratio*100:.0f}% < 50% (Doji/Indecision)"
+        # Gate 2: Clean trigger candle body (body_ratio >= 0.40)
+        if body_ratio < 0.40:
+            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | Body {body_ratio*100:.0f}% < 40% (Doji/Indecision)"
             return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
 
         # Gate 3: EMA ribbon alignment matching predicted direction
@@ -150,7 +150,7 @@ class SignalPredictor:
             gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | RSI-7 {rsi_7:.1f} Outside DOWN Zone (30-55)"
             return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.76), 4), gate_msg, gate_msg
 
-        # Gate 5: Calibrated ensemble probability >= confidence_threshold (default 0.85)
+        # Gate 5: Calibrated ensemble probability >= confidence_threshold (default 0.75)
         final_conf = round(ml_prob, 4)
         if final_conf < confidence_threshold:
             gate_msg = (
@@ -170,7 +170,7 @@ class SignalPredictor:
         features_df: pd.DataFrame,
         pair: str = "EURUSD=X",
         timeframe: str = "1m",
-        confidence_threshold: float = 0.85,
+        confidence_threshold: float = 0.75,
     ) -> Dict[str, Any]:
         """
         Purified Sniper Inference Engine:
@@ -247,7 +247,7 @@ class SignalPredictor:
         pair: str = "EURUSD=X",
         timeframe: str = "1m",
         eval_bars: int = 300,
-        confidence_threshold: float = 0.85,
+        confidence_threshold: float = 0.75,
     ) -> Dict[str, Any]:
         """
         Verified Walk-Forward Out-of-Sample Sniper Backtest over the latest closed candles

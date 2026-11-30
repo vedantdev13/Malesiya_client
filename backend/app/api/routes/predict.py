@@ -293,7 +293,7 @@ async def get_trading_signal(
     pair: str = Query(default="EURUSD=X", description="Asset pair e.g. EURUSD=X"),
     timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
     confidence_threshold: float = Query(
-        default=0.85, ge=0.5, le=0.98, description="Confidence threshold for UP/DOWN signal (default 0.85 High Precision)"
+        default=0.75, ge=0.5, le=0.98, description="Confidence threshold for UP/DOWN signal (default 0.75 Active Sniper)"
     ),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
@@ -417,7 +417,9 @@ async def get_trading_signal(
     bt_win_rate = bt_data.get("sniper_win_rate")
     bt_trades = bt_data.get("sniper_trades_count")
     if (not bt_trades) and isinstance(bt_data.get("walk_forward_oos"), dict):
-        wf_th = bt_data["walk_forward_oos"].get("thresholds", {}).get("0.85", {})
+        wf_thresholds = bt_data["walk_forward_oos"].get("thresholds", {})
+        th_key = f"{confidence_threshold:.2f}" if f"{confidence_threshold:.2f}" in wf_thresholds else ("0.85" if "0.85" in wf_thresholds else (list(wf_thresholds.keys())[0] if wf_thresholds else ""))
+        wf_th = wf_thresholds.get(th_key, {})
         if wf_th.get("sniper_trades", 0) > 0:
             bt_win_rate = wf_th["sniper_win_rate"]
             bt_trades = wf_th["sniper_trades"]
@@ -492,7 +494,7 @@ async def get_sniper_backtest(
     pair: str = Query(default="EURUSD=X", description="Asset pair e.g. EURUSD=X"),
     timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
     confidence_threshold: float = Query(
-        default=0.85, ge=0.5, le=0.98, description="Sniper confidence threshold (default 0.85)"
+        default=0.75, ge=0.5, le=0.98, description="Sniper confidence threshold (default 0.75)"
     ),
     eval_bars: int = Query(default=300, ge=30, le=1000, description="Recent closed candles to evaluate"),
     db: AsyncSession = Depends(get_db),
@@ -663,7 +665,7 @@ async def _scan_single_pair(pair: str, timeframe: str, threshold: float) -> Dict
 async def scan_all_opportunities(
     timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
     threshold: float = Query(
-        default=0.85, ge=0.5, le=0.98, description="Confidence threshold (default 0.85 High Precision)"
+        default=0.75, ge=0.5, le=0.98, description="Confidence threshold (default 0.75 Active Sniper)"
     ),
 ) -> Dict[str, Any]:
     """

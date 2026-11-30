@@ -43,7 +43,7 @@ export default function App() {
   const [isBackendConnected, setIsBackendConnected]   = useState(false);
   const [lastPrice, setLastPrice]                     = useState(null);
   const [priceChange, setPriceChange]                 = useState(0);
-  const [confidenceThreshold, setConfidenceThreshold] = useState(0.85);
+  const [confidenceThreshold, setConfidenceThreshold] = useState(0.75);
 
   const [activeSignal, setActiveSignal]               = useState(null);
   const [signalHistory, setSignalHistory]             = useState([]);
@@ -372,7 +372,7 @@ export default function App() {
                   <ShieldCheck className={`w-3.5 h-3.5 ${isHighPrecision ? 'text-[#F59E0B]' : 'text-[#10B981]'}`} />
                 </div>
                 <div className={`font-mono text-sm font-bold mt-1 ${isHighPrecision ? 'text-[#10B981]' : 'text-[#F59E0B]'}`}>
-                  {isHighPrecision ? 'High Precision (85%)' : `Balanced (${thresholdPct}%)`}
+                  {thresholdPct >= 85 ? `High Precision (${thresholdPct}%)` : `Active Sniper (${thresholdPct}%)`}
                 </div>
               </div>
 

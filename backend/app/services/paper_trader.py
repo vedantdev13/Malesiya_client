@@ -42,7 +42,7 @@ ENABLED_PAIRS: List[Dict[str, str]] = [
 ]
 
 POLL_INTERVAL_SECONDS: int = 60          # Check for new candles every 60s
-CONFIDENCE_THRESHOLD: float = 0.85       # Strict 85% Sniper confidence filter
+CONFIDENCE_THRESHOLD: float = 0.75       # Active 75% Sniper confidence filter
 MIN_CANDLES_FOR_INFERENCE: int = 60
 TRAINING_CANDLE_LIMIT: int = 5000
 

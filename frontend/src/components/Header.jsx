@@ -124,14 +124,14 @@ export default function Header({
                 >
                   {thresholdPct}%
                 </span>
-                {isHighPrecision && (
+                {thresholdPct >= 85 && (
                   <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-[#10B981]/20 text-[#10B981] border border-[#10B981]/30 font-semibold uppercase tracking-wide">
-                    85% High Precision
+                    {thresholdPct}% High Precision
                   </span>
                 )}
-                {isBalanced && (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-[#F59E0B]/20 text-[#F59E0B] border border-[#F59E0B]/30 font-semibold uppercase tracking-wide">
-                    Custom ({thresholdPct}%)
+                {thresholdPct < 85 && (
+                  <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-[#10B981]/20 text-[#10B981] border border-[#10B981]/30 font-semibold uppercase tracking-wide">
+                    {thresholdPct === 75 ? '75% Active Sniper' : `Sniper (${thresholdPct}%)`}
                   </span>
                 )}
               </div>
