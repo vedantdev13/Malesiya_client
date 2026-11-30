@@ -258,7 +258,7 @@ class LiveStreamer:
                 except Exception as e:
                     logger.debug(f"Anchor sync loop error: {e}")
 
-                await asyncio.sleep(20.0)
+                await asyncio.sleep(45.0)
 
     def _update_candle_buckets(self, state: AssetState, now_sec: int):
         """Update active candles across 1m, 5m, 15m strictly from genuine live price (zero drift)."""

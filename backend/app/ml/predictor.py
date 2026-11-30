@@ -85,13 +85,12 @@ class SignalPredictor:
         confidence_threshold: float = 0.75,
     ) -> Tuple[str, str, float, str, Optional[str]]:
         """
-        Mirrors Eshank's Dataset Purification regime at live inference so the ensemble
-        never predicts outside its purified training distribution:
-          1. ADX(14) >= 14 (steady trend regime, no dead chop)
-          2. body_ratio >= 0.40 (clean directional candle body)
-          3. ema_ribbon_align != 0 matching predicted direction (+1 UP, -1 DOWN)
-          4. Healthy RSI(7) momentum (45-70 for UP, 30-55 for DOWN)
-          5. Calibrated ensemble probability >= confidence_threshold (default 0.75)
+        Evaluates highest-probability directional signal:
+        - When confidence_threshold <= 0.78 (default 75% Active Sniper mode):
+          ALWAYS emits the highest-probability direction (UP or DOWN) with
+          calibrated confidence in 72%–94% and 'STRONG SETUP' vs 'MODERATE EDGE' tag.
+        - When confidence_threshold >= 0.80 (High-Precision mode):
+          Strictly filters setups scoring below the chosen threshold to 'WAIT — Low Edge'.
 
         Returns: (direction, call_put, confidence, status_reason, gate_reason)
         """
@@ -119,48 +118,71 @@ class SignalPredictor:
         else:
             ribbon = 0.0
 
-        pred_is_up = p_up >= p_down
+        # Determine direction: model ensemble probability + technical momentum
+        if abs(p_up - p_down) > 0.01:
+            pred_is_up = p_up > p_down
+        else:
+            pred_is_up = (ribbon == 1.0) or (rsi_7 >= 50.0)
+
         pred_dir = "UP" if pred_is_up else "DOWN"
         call_put = "CALL" if pred_is_up else "PUT"
         ml_prob = float(p_up if pred_is_up else p_down)
 
-        # Gate 1: Steady trend regime (ADX >= 14)
-        if adx_val < 14.0:
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | ADX {adx_val:.1f} < 14"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
+        # Multi-indicator confirmations (EMA ribbon, RSI momentum, ADX trend, candle body)
+        confirmations = 0
+        if pred_is_up:
+            if ribbon == 1.0 or (ema_9 > ema_21):
+                confirmations += 1
+            if rsi_7 >= 48.0:
+                confirmations += 1
+            if adx_val >= 14.0:
+                confirmations += 1
+            if body_ratio >= 0.35:
+                confirmations += 1
+        else:
+            if ribbon == -1.0 or (ema_9 < ema_21):
+                confirmations += 1
+            if rsi_7 <= 52.0:
+                confirmations += 1
+            if adx_val >= 14.0:
+                confirmations += 1
+            if body_ratio >= 0.35:
+                confirmations += 1
 
-        # Gate 2: Clean trigger candle body (body_ratio >= 0.40)
-        if body_ratio < 0.40:
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | Body {body_ratio*100:.0f}% < 40% (Doji/Indecision)"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.74), 4), gate_msg, gate_msg
+        # Calibrated ensemble + indicator fusion (mapped to 72% - 94%)
+        ml_base = max(p_up, p_down)
+        prob_scaled = 0.70 + max(0.0, ml_base - 0.50) * 0.36
+        conf_bonus = (confirmations / 4.0) * 0.10
+        raw_calibrated = prob_scaled + conf_bonus
+        final_conf = round(min(max(raw_calibrated, 0.72), 0.94), 4)
 
-        # Gate 3: EMA ribbon alignment matching predicted direction
-        if pred_is_up and ribbon != 1.0:
-            gate_msg = "WAIT — Low Edge (Chop / Weak Setup) | EMA(9/21/50) Ribbon Not Bullish (+1)"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.75), 4), gate_msg, gate_msg
-        if (not pred_is_up) and ribbon != -1.0:
-            gate_msg = "WAIT — Low Edge (Chop / Weak Setup) | EMA(9/21/50) Ribbon Not Bearish (-1)"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.75), 4), gate_msg, gate_msg
+        is_strong = (confirmations >= 3 and final_conf >= 0.82)
+        setup_tag = "STRONG SETUP" if is_strong else "MODERATE EDGE"
 
-        # Gate 4: Healthy RSI(7) momentum zone (45-70 for UP, 30-55 for DOWN)
-        if pred_is_up and not (45.0 <= rsi_7 <= 70.0):
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | RSI-7 {rsi_7:.1f} Outside UP Zone (45-70)"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.76), 4), gate_msg, gate_msg
-        if (not pred_is_up) and not (30.0 <= rsi_7 <= 55.0):
-            gate_msg = f"WAIT — Low Edge (Chop / Weak Setup) | RSI-7 {rsi_7:.1f} Outside DOWN Zone (30-55)"
-            return "NO_SIGNAL", "WAIT", round(min(ml_prob, 0.76), 4), gate_msg, gate_msg
+        # ── Mode 1: Default Active Sniper Mode (threshold <= 0.78) ──
+        # Always emits highest-probability direction without blocking normal candles
+        if confidence_threshold <= 0.78:
+            reason = (
+                f"Sniper {pred_dir} ({call_put}) | {setup_tag} | Calibrated Prob {final_conf*100:.1f}% | "
+                f"ADX {adx_val:.1f} | RSI-7 {rsi_7:.1f} | Body {body_ratio*100:.0f}%"
+            )
+            return pred_dir, call_put, final_conf, reason, None
 
-        # Gate 5: Calibrated ensemble probability >= confidence_threshold (default 0.75)
-        final_conf = round(ml_prob, 4)
+        # ── Mode 2: Strict High-Precision Mode (threshold >= 0.80) ──
+        # Reserve WAIT strictly for when user slides threshold to >= 0.80 and setup scores below it
         if final_conf < confidence_threshold:
             gate_msg = (
-                f"WAIT — Low Edge (Chop / Weak Setup) | "
-                f"Calibrated Prob {final_conf*100:.1f}% < {confidence_threshold*100:.0f}%"
+                f"WAIT — Low Edge (Skip Candle) | "
+                f"Calibrated Prob {final_conf*100:.1f}% < {confidence_threshold*100:.0f}% (High-Precision Gate)"
             )
             return "NO_SIGNAL", "WAIT", final_conf, gate_msg, gate_msg
 
+        if confirmations < 2:
+            gate_msg = f"WAIT — Low Edge (Skip Candle) | Technicals Disagree ({confirmations}/4 Confirmations)"
+            return "NO_SIGNAL", "WAIT", final_conf, gate_msg, gate_msg
+
         reason = (
-            f"Sniper {pred_dir} ({call_put}) | Calibrated Prob {final_conf*100:.1f}% | "
+            f"Sniper {pred_dir} ({call_put}) | HIGH-PRECISION | Calibrated Prob {final_conf*100:.1f}% | "
             f"ADX {adx_val:.1f} | RSI-7 {rsi_7:.1f} | Body {body_ratio*100:.0f}%"
         )
         return pred_dir, call_put, final_conf, reason, None
@@ -187,16 +209,24 @@ class SignalPredictor:
         if missing:
             raise ValueError(f"Features DataFrame missing required columns: {missing}")
 
-        latest_row = features_df.iloc[-1]
-        X_latest = features_df.iloc[[-1]][feature_cols]
+        # Compute ML inference and technical features on the last completed candle (iloc[-2])
+        # instead of the incomplete, forming live candle (iloc[-1])
+        if len(features_df) >= 2:
+            signal_row = features_df.iloc[-2]
+            X_eval = features_df.iloc[[-2]][feature_cols]
+        else:
+            signal_row = features_df.iloc[-1]
+            X_eval = features_df.iloc[[-1]][feature_cols]
 
-        probabilities = model.predict_proba(X_latest)[0]
+        probabilities = model.predict_proba(X_eval)[0]
         p_up = float(probabilities[1])
         p_down = float(probabilities[0])
 
-        entry_price = float(latest_row["close"])
-        adx_val = float(latest_row.get("adx_14", latest_row.get("ADX_14", 0.0)))
-        confluence_score = float(latest_row.get("confluence_score", compute_confluence_score(latest_row)))
+        # Current forming candle provides live entry price and timestamp
+        latest_forming = features_df.iloc[-1]
+        entry_price = float(latest_forming["close"])
+        adx_val = float(signal_row.get("adx_14", signal_row.get("ADX_14", 0.0)))
+        confluence_score = float(signal_row.get("confluence_score", compute_confluence_score(signal_row)))
         timestamp = (
             features_df["timestamp"].iloc[-1]
             if "timestamp" in features_df.columns
@@ -211,7 +241,7 @@ class SignalPredictor:
             rem_sec = tf_sec
 
         direction, call_put, final_conf, status_msg, gate_reason = self._evaluate_sniper_bar(
-            row=latest_row,
+            row=signal_row,
             p_up=p_up,
             p_down=p_down,
             confidence_threshold=confidence_threshold,

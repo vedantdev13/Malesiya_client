@@ -15,16 +15,16 @@ from sqlalchemy import desc, select
 logger = logging.getLogger(__name__)
 
 _TICK_CACHE: Dict[str, Dict[str, Any]] = {}
-_TICK_TTL = 15.0  # 15-second shared cache for live ticks
+_TICK_TTL = 5.0  # 5-second shared cache for live ticks
 
 _TD_LIVE_CACHE: Dict[str, Dict[str, Any]] = {}
-_TD_LIVE_TTL = 15.0  # 15-second shared cache for live Twelve Data OHLC bars
+_TD_LIVE_TTL = 45.0  # 45-second shared cache for live Twelve Data OHLC bars (<= 4 req/min safe)
 
 _TD_TRAIN_CACHE: Dict[str, Dict[str, Any]] = {}
 _TD_TRAIN_TTL = 600.0  # 10-minute cache for 5000-bar training fetches
 
 _TD_PRICE_CACHE: Dict[str, Any] = {"ts": 0.0, "prices": {}}
-_TD_PRICE_TTL = 15.0  # 15-second shared cache for batch /price quotes
+_TD_PRICE_TTL = 45.0  # 45-second shared cache for batch /price quotes
 
 _FETCH_LOCKS: Dict[str, asyncio.Lock] = {}
 
@@ -720,23 +720,27 @@ class DataFetcher:
         now_sec = int(datetime.now(timezone.utc).timestamp())
         bucket_ts = now_sec - (now_sec % tf_sec)
 
-        # 1. Primary: Twelve Data institutional feed (using 15s shared cache)
+        # 1. Primary: Twelve Data institutional feed (using 45s shared cache)
         if self._get_td_key() and self.to_twelvedata_symbol(norm_pair):
-            # Prefer fresh 15s live time_series cache first (0 extra credits)
+            # Prefer fresh 45s live time_series cache first (0 extra credits)
             td_interval = self.TD_INTERVAL_MAP.get(tf, "1min")
             live_entry = _TD_LIVE_CACHE.get(f"{norm_pair}:{td_interval}")
             latest_bar = None
             if live_entry and (now - live_entry["ts"]) < _TD_LIVE_TTL and live_entry["candles"]:
                 latest_bar = live_entry["candles"][-1]
 
-            prices = await self.fetch_twelvedata_batch_prices()
-            spot_p = prices.get(norm_pair)
-
-            if spot_p is None and latest_bar is not None:
+            # Priority 1: Use price from 45s cached bar (0 API credits)
+            spot_p = None
+            if latest_bar is not None:
                 spot_p = float(latest_bar["close"])
 
+            # Priority 2: Use cached batch price if available
             if spot_p is None:
-                # Fetch 1m time_series directly (populated into 15s shared cache)
+                prices = await self.fetch_twelvedata_batch_prices(force_refresh=False)
+                spot_p = prices.get(norm_pair)
+
+            # Priority 3: Fetch 1m time_series (populates 45s shared cache for all subsequent calls)
+            if spot_p is None:
                 td_bars = await self._fetch_twelvedata_ohlcv(norm_pair, tf, limit=100, wait_for_quota=False)
                 if td_bars:
                     latest_bar = td_bars[-1]
