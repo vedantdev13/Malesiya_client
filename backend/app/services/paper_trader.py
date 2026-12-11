@@ -36,15 +36,17 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 ENABLED_PAIRS: List[Dict[str, str]] = [
-    {"pair": "EURUSD=X", "timeframe": "5m"},
-    {"pair": "GBPUSD=X", "timeframe": "5m"},
-    {"pair": "USDJPY=X", "timeframe": "5m"},
+    {"pair": "BTCUSDT", "timeframe": "1m"},
+    {"pair": "ETHUSDT", "timeframe": "1m"},
+    {"pair": "SOLUSDT", "timeframe": "1m"},
+    {"pair": "XRPUSDT", "timeframe": "1m"},
+    {"pair": "BNBUSDT", "timeframe": "1m"},
 ]
 
 POLL_INTERVAL_SECONDS: int = 60          # Check for new candles every 60s
-CONFIDENCE_THRESHOLD: float = 0.75       # Active 75% Sniper confidence filter
+CONFIDENCE_THRESHOLD: float = 0.75       # Active 75% AI confidence filter
 MIN_CANDLES_FOR_INFERENCE: int = 60
-TRAINING_CANDLE_LIMIT: int = 5000
+TRAINING_CANDLE_LIMIT: int = 25000
 
 TIMEFRAME_SECONDS: Dict[str, int] = {
     "1m": 60, "3m": 180, "5m": 300, "15m": 900,

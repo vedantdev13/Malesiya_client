@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 _TICK_CACHE: Dict[str, Dict[str, Any]] = {}
 _TICK_TTL = 5.0  # 5-second shared cache for live ticks
 
+_BINANCE_LIVE_CACHE: Dict[str, Dict[str, Any]] = {}
+_BINANCE_LIVE_TTL = 15.0  # 15-second REST cache (live_streamer WS merges sub-second live updates)
+
 _TD_LIVE_CACHE: Dict[str, Dict[str, Any]] = {}
 _TD_LIVE_TTL = 45.0  # 45-second shared cache for live Twelve Data OHLC bars (<= 4 req/min safe)
 
@@ -147,6 +150,25 @@ class DataFetcher:
         "EURJPY=X", "GBPJPY=X", "NZDUSD=X", "USDCAD=X", "USDCHF=X",
     }
 
+    BINANCE_ENDPOINTS = [
+        "https://api.binance.com/api/v3/klines",
+        "https://data-api.binance.vision/api/v3/klines",
+    ]
+
+    CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"]
+
+    BINANCE_INTERVAL_MAP = {
+        "1m": "1m",
+        "3m": "3m",
+        "5m": "5m",
+        "15m": "15m",
+        "30m": "30m",
+        "1h": "1h",
+        "2h": "2h",
+        "4h": "4h",
+        "1d": "1d",
+    }
+
     def __init__(self) -> None:
         self.last_source: Dict[str, str] = {}
 
@@ -154,7 +176,7 @@ class DataFetcher:
         return (settings.TWELVEDATA_API_KEY or "").strip()
 
     def normalize_pair(self, pair: str) -> str:
-        cleaned = pair.strip().upper().replace("/", "").replace("_OTC", "").replace("OTC", "")
+        cleaned = pair.strip().upper().replace("/", "").replace("-", "").replace("_OTC", "").replace("OTC", "")
         if cleaned.endswith("=X"):
             return cleaned
         if cleaned in {"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY", "GBPJPY", "NZDUSD", "USDCAD", "USDCHF"}:
@@ -178,6 +200,8 @@ class DataFetcher:
         src = self.last_source.get(norm)
         if src:
             return src
+        if not self.is_forex(norm):
+            return "Binance Live WS"
         return "Twelve Data Live" if self._get_td_key() else "Yahoo Finance"
 
     def normalize_forex_candles(
@@ -524,34 +548,118 @@ class DataFetcher:
     async def _fetch_binance_ohlcv(
         self, symbol: str, timeframe: str, limit: int
     ) -> List[Dict[str, Any]]:
-        url = "https://api.binance.com/api/v3/klines"
-        binance_interval = "1m" if timeframe.lower() == "1m" else ("5m" if timeframe.lower() == "5m" else "15m")
-        fetch_limit = min(max(limit, 10), 1000)
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r = await client.get(
-                    url,
-                    params={"symbol": symbol, "interval": binance_interval, "limit": fetch_limit},
-                )
-                if r.status_code == 200:
-                    raw_data = r.json()
-                    candles = []
-                    for item in raw_data:
-                        open_time_ms = item[0]
-                        dt = datetime.fromtimestamp(open_time_ms / 1000.0, tz=timezone.utc).replace(tzinfo=None)
-                        candles.append({
-                            "timestamp": dt,
-                            "time": int(open_time_ms // 1000),
-                            "open": float(item[1]),
-                            "high": float(item[2]),
-                            "low": float(item[3]),
-                            "close": float(item[4]),
-                            "volume": float(item[5]),
-                        })
-                    return candles
-        except Exception as e:
-            logger.warning(f"Binance fetch error for {symbol}: {e}")
-        return []
+        """
+        Fetch gap-free institutional crypto OHLCV + Taker Buy Base Asset Volume
+        from official Binance REST API (/api/v3/klines), paginating backwards
+        with endTime up to 25,000+ bars cleanly.
+        """
+        binance_interval = self.BINANCE_INTERVAL_MAP.get(timeframe.lower(), "1m")
+        target_limit = max(10, int(limit))
+        cache_key = f"{symbol}:{binance_interval}"
+        now_mono = time.monotonic()
+
+        if target_limit <= 500:
+            cached = _BINANCE_LIVE_CACHE.get(cache_key)
+            if cached and (now_mono - cached["ts"]) < _BINANCE_LIVE_TTL and len(cached["candles"]) >= target_limit:
+                self.last_source[symbol] = "Binance Live REST"
+                return list(cached["candles"][-target_limit:])
+
+        collected_batches: List[List[Dict[str, Any]]] = []
+        total_collected = 0
+        end_time_ms: Optional[int] = None
+        seen_times = set()
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            while total_collected < target_limit:
+                batch_size = min(1000, max(target_limit - total_collected, 150 if target_limit <= 500 else 0))
+                params: Dict[str, Any] = {
+                    "symbol": symbol,
+                    "interval": binance_interval,
+                    "limit": batch_size,
+                }
+                if end_time_ms is not None:
+                    params["endTime"] = end_time_ms
+
+                raw_data = None
+                for endpoint in self.BINANCE_ENDPOINTS:
+                    try:
+                        r = await client.get(endpoint, params=params)
+                        if r.status_code == 200:
+                            raw_data = r.json()
+                            break
+                        if r.status_code in (429, 418):
+                            await asyncio.sleep(1.5)
+                    except Exception as ex:
+                        logger.debug(f"Binance endpoint {endpoint} error for {symbol}: {ex}")
+
+                if not raw_data or not isinstance(raw_data, list):
+                    break
+
+                batch_candles: List[Dict[str, Any]] = []
+                earliest_open_ms: Optional[int] = None
+                for item in raw_data:
+                    open_time_ms = int(item[0])
+                    if earliest_open_ms is None or open_time_ms < earliest_open_ms:
+                        earliest_open_ms = open_time_ms
+                    t_sec = int(open_time_ms // 1000)
+                    if t_sec in seen_times:
+                        continue
+                    seen_times.add(t_sec)
+                    dt = datetime.fromtimestamp(open_time_ms / 1000.0, tz=timezone.utc).replace(tzinfo=None)
+                    batch_candles.append({
+                        "timestamp": dt,
+                        "time": t_sec,
+                        "open": float(item[1]),
+                        "high": float(item[2]),
+                        "low": float(item[3]),
+                        "close": float(item[4]),
+                        "volume": float(item[5]),
+                        "taker_buy_base_asset_volume": float(item[9]) if len(item) > 9 else 0.0,
+                    })
+
+                if not batch_candles:
+                    break
+
+                collected_batches.append(batch_candles)
+                total_collected += len(batch_candles)
+
+                if len(raw_data) < batch_size or earliest_open_ms is None:
+                    break
+
+                end_time_ms = earliest_open_ms - 1
+                # Gentle pacing only for huge multi-page historical fetches
+                if target_limit > 2000:
+                    await asyncio.sleep(0.05)
+
+        if not collected_batches:
+            return []
+
+        # Reverse batch order so earliest bars come first, then sort strictly chronologically
+        candles: List[Dict[str, Any]] = []
+        for batch in reversed(collected_batches):
+            candles.extend(batch)
+
+        candles.sort(key=lambda c: c["time"])
+        if len(candles) > target_limit:
+            candles = candles[-target_limit:]
+
+        if candles:
+            self.last_source[symbol] = "Binance Live REST"
+            if target_limit <= 1000:
+                _BINANCE_LIVE_CACHE[cache_key] = {"ts": time.monotonic(), "candles": candles[-500:]}
+                self._sync_streamer_from_candle(symbol, timeframe.lower(), candles[-1])
+
+        return candles
+
+    async def fetch_binance_raw_ohlcv(
+        self, pair: str, timeframe: str = "1m", limit: int = 25000
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch up to 25,000 gap-free institutional Binance klines (with taker_buy_base_asset_volume)
+        for dataset construction and ML training.
+        """
+        norm_pair = self.normalize_pair(pair)
+        return await self._fetch_binance_ohlcv(symbol=norm_pair, timeframe=timeframe.lower(), limit=limit)
 
     def _sync_fetch_yfinance(
         self, symbol: str, interval: str, period: str, limit: int
@@ -699,8 +807,8 @@ class DataFetcher:
     async def fetch_live_tick(self, pair: str, timeframe: str = "1m") -> Dict[str, Any]:
         """
         Instantaneous live quote and active candlestick bar:
-        Primary: Twelve Data /price + cached 1min/5min bar (15s shared cache).
-        Fallback: Yahoo Finance 1m bar -> open.er-api.com -> DB.
+        - Crypto: Binance Live REST / cached bar (with taker_buy_base_asset_volume).
+        - Forex: Twelve Data /price + cached 1min/5min bar -> Yahoo Finance -> ER-API -> DB.
         """
         norm_pair = self.normalize_pair(pair)
         tf = timeframe.lower()
@@ -712,7 +820,33 @@ class DataFetcher:
             return cached["data"]
 
         if not self.is_forex(norm_pair):
-            return {"status": "error", "pair": norm_pair, "message": "Forex-focused platform"}
+            dec = 4 if "XRP" in norm_pair else (2 if any(k in norm_pair for k in ("BTC", "ETH", "BNB", "SOL")) else 4)
+            bars = await self._fetch_binance_ohlcv(norm_pair, tf, limit=2)
+            if bars:
+                latest = bars[-1]
+                cur_p = round(float(latest["close"]), dec)
+                bucket_ts = int(latest["time"])
+                result_data = {
+                    "status": "success",
+                    "pair": norm_pair,
+                    "timeframe": timeframe,
+                    "source": "Binance Live REST",
+                    "price": cur_p,
+                    "candle": {
+                        "time": bucket_ts,
+                        "open": round(float(latest["open"]), dec),
+                        "high": round(float(latest["high"]), dec),
+                        "low": round(float(latest["low"]), dec),
+                        "close": cur_p,
+                        "volume": float(latest.get("volume", 0.0) or 0.0),
+                        "taker_buy_base_asset_volume": float(latest.get("taker_buy_base_asset_volume", 0.0) or 0.0),
+                    },
+                    "timestamp": datetime.fromtimestamp(bucket_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+                self.last_source[norm_pair] = "Binance Live REST"
+                _TICK_CACHE[cache_key] = {"ts": now, "data": result_data}
+                return result_data
+            return {"status": "error", "pair": norm_pair, "message": f"Failed to fetch Binance tick for {norm_pair}"}
 
         is_jpy = "JPY" in norm_pair
         dec = 3 if is_jpy else 5

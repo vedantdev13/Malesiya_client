@@ -57,10 +57,10 @@ class MarketDataService:
     def normalize_pair(self, pair: str) -> str:
         """
         Normalize pair string to standard canonical representation:
-        - Forex: EURUSD=X, GBPUSD=X, USDJPY=X, AUDUSD=X
-        - Crypto: BTCUSDT, ETHUSDT, SOLUSDT
+        - Crypto: BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT
+        - Secondary Forex: EURUSD=X, GBPUSD=X, USDJPY=X, AUDUSD=X
         """
-        cleaned = pair.strip().upper().replace("/", "").replace("_OTC", "").replace("OTC", "")
+        cleaned = pair.strip().upper().replace("/", "").replace("-", "").replace("_OTC", "").replace("OTC", "")
         if cleaned.endswith("=X"):
             return cleaned
         if cleaned in {"EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "EURJPY", "GBPJPY", "NZDUSD", "USDCAD", "USDCHF"}:

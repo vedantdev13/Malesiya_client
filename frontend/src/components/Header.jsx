@@ -12,11 +12,16 @@ export default function Header({
   confidenceThreshold,
   onConfidenceChange,
 }) {
-  // Only the 3 Core Quotex Forex pairs
+  // Primary Binance Institutional Crypto pairs + optional Secondary Quotex FX pairs
   const pairs = [
-    { label: 'EUR / USD (Quotex FX)', value: 'EURUSD=X', group: 'Quotex Forex' },
-    { label: 'GBP / USD (Quotex FX)', value: 'GBPUSD=X', group: 'Quotex Forex' },
-    { label: 'USD / JPY (Quotex FX)', value: 'USDJPY=X', group: 'Quotex Forex' },
+    { label: 'BTC / USDT (Binance Live)', value: 'BTCUSDT', group: 'Binance Crypto' },
+    { label: 'ETH / USDT (Binance Live)', value: 'ETHUSDT', group: 'Binance Crypto' },
+    { label: 'SOL / USDT (Binance Live)', value: 'SOLUSDT', group: 'Binance Crypto' },
+    { label: 'XRP / USDT (Binance Live)', value: 'XRPUSDT', group: 'Binance Crypto' },
+    { label: 'BNB / USDT (Binance Live)', value: 'BNBUSDT', group: 'Binance Crypto' },
+    { label: 'EUR / USD (Secondary FX)', value: 'EURUSD=X', group: 'Secondary FX' },
+    { label: 'GBP / USD (Secondary FX)', value: 'GBPUSD=X', group: 'Secondary FX' },
+    { label: 'USD / JPY (Secondary FX)', value: 'USDJPY=X', group: 'Secondary FX' },
   ];
 
   const timeframes = ['1m', '5m', '15m'];
@@ -40,7 +45,7 @@ export default function Header({
                   QUANTUM <span className="text-[#10B981]">AI</span>
                 </span>
                 <span className="text-[10px] font-semibold uppercase tracking-widest px-1.5 py-0.5 rounded bg-[#10B981]/20 text-[#10B981] border border-[#10B981]/30">
-                  QUOTEX FX
+                  BINANCE AI
                 </span>
               </div>
             </div>
@@ -54,7 +59,7 @@ export default function Header({
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#10B981] opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-[#10B981]"></span>
             </span>
-            <span className="text-[11px] font-medium text-[#9CA3AF] tracking-wide">LIVE FX FEED</span>
+            <span className="text-[11px] font-medium text-[#9CA3AF] tracking-wide">BINANCE LIVE WS</span>
           </div>
 
           {/* Live Price */}
@@ -62,7 +67,13 @@ export default function Header({
             <div className="hidden md:flex items-center gap-2 font-mono">
               <span className="text-sm font-semibold text-white">
                 {lastPrice.toLocaleString(undefined, {
-                  minimumFractionDigits: selectedPair.includes('JPY') ? 3 : 5,
+                  minimumFractionDigits: selectedPair.includes('JPY')
+                    ? 3
+                    : selectedPair.includes('=X')
+                    ? 5
+                    : selectedPair.includes('XRP')
+                    ? 4
+                    : 2,
                 })}
               </span>
               {priceChange !== undefined && (
@@ -156,7 +167,7 @@ export default function Header({
               }`}
           >
             {isBackendConnected ? (
-              <><Wifi className="w-3.5 h-3.5" /><span>Quotex Engine Active</span></>
+              <><Wifi className="w-3.5 h-3.5" /><span>Binance AI Active</span></>
             ) : (
               <><WifiOff className="w-3.5 h-3.5" /><span>Connecting...</span></>
             )}

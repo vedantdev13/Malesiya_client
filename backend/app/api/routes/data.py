@@ -64,6 +64,7 @@ async def fetch_market_data(
                 "low": c["low"],
                 "close": c["close"],
                 "volume": c["volume"],
+                "taker_buy_base_asset_volume": c.get("taker_buy_base_asset_volume", 0.0),
             }
             for c in candles
         ],

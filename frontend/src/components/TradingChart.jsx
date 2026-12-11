@@ -8,7 +8,9 @@ const TF_SECONDS = { '1m': 60, '5m': 300, '15m': 900 };
 
 function getPrecision(pair) {
   if (pair.includes('JPY')) return 3;
-  return 5;
+  if (pair.includes('=X')) return 5;
+  if (pair.includes('XRP')) return 4;
+  return 2;
 }
 
 function resolveMarketWsUrl() {
@@ -342,7 +344,7 @@ export default function TradingChart({ pair, timeframe, onPriceUpdate }) {
           <div className="flex items-center gap-1.5 font-bold text-sm text-[#F3F4F6]">
             <span>{pair.replace('=X', '')}</span>
             <span className="text-[#10B981] text-xs font-semibold px-1.5 py-0.5 rounded bg-[#10B981]/15">
-              [{timeframe} FX]
+              [{timeframe} {pair.includes('=X') ? 'FX' : 'BINANCE'}]
             </span>
           </div>
 
@@ -437,7 +439,7 @@ export default function TradingChart({ pair, timeframe, onPriceUpdate }) {
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#151D2A]/70 backdrop-blur-sm">
             <div className="flex flex-col items-center gap-2">
               <div className="w-7 h-7 border-2 border-[#10B981] border-t-transparent rounded-full animate-spin" />
-              <span className="text-xs text-[#9CA3AF] font-mono">Loading Quotex real-time feed...</span>
+              <span className="text-xs text-[#9CA3AF] font-mono">Loading Binance live feed...</span>
             </div>
           </div>
         )}

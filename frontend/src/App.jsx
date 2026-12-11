@@ -37,8 +37,8 @@ const isSamePair = (p1, p2) => {
 const TF_SECONDS = { '1m': 60, '5m': 300, '15m': 900 };
 
 export default function App() {
-  // 100% Focused on Quotex Forex (EUR/USD, GBP/USD, USD/JPY) on 1m
-  const [selectedPair, setSelectedPair]               = useState('EURUSD=X');
+  // Default to BTCUSDT 1m on load (Binance Live WS + 25k AI)
+  const [selectedPair, setSelectedPair]               = useState('BTCUSDT');
   const [selectedTimeframe, setSelectedTimeframe]     = useState('1m');
   const [isBackendConnected, setIsBackendConnected]   = useState(false);
   const [lastPrice, setLastPrice]                     = useState(null);
@@ -248,22 +248,22 @@ export default function App() {
     }
   };
 
-  // ─── Train All 6 Quotex Sniper Models (1m & 5m Purified Institutional) ────
+  // ─── Train All 10 Binance AI Models (1m & 5m x 25k Institutional Bars) ──
   const handleTrainPrimaryFx = async () => {
     setIsTrainingFx(true);
     setActionNotice(null);
     try {
       const res = await trainAllQuotex();
-      const trained = res.models_trained ?? 6;
+      const trained = res.models_trained ?? 10;
       setActionNotice({
         type: 'success',
-        text: `Quotex Sniper Trained (${trained} models on ${res.total_candles?.toLocaleString() || '30,000'} Twelve Data bars) in ${res.elapsed_seconds}s.`,
+        text: `Binance AI Trained (${trained} models on ${res.total_candles?.toLocaleString() || '250,000'} Binance bars) in ${res.elapsed_seconds}s.`,
       });
       setPerfRefreshKey(k => k + 1);
     } catch (err) {
       setActionNotice({
         type: 'error',
-        text: 'Quotex Sniper training error: ' + (err.response?.data?.detail || err.message),
+        text: 'Binance AI training error: ' + (err.response?.data?.detail || err.message),
       });
     } finally {
       setIsTrainingFx(false);
@@ -272,7 +272,13 @@ export default function App() {
 
   const thresholdPct = Math.round(confidenceThreshold * 100);
   const isHighPrecision = thresholdPct >= 80;
-  const dec = selectedPair.includes('JPY') ? 3 : 5;
+  const dec = selectedPair.includes('JPY')
+    ? 3
+    : selectedPair.includes('=X')
+    ? 5
+    : selectedPair.includes('XRP')
+    ? 4
+    : 2;
 
   const fmtTime = (secs) => {
     const m = Math.floor(secs / 60);
@@ -354,7 +360,7 @@ export default function App() {
                   <BarChart2 className="w-3.5 h-3.5 text-[#3B82F6]" />
                 </div>
                 <div className="font-mono text-sm font-bold text-white mt-1 truncate">
-                  {selectedPair.replace('=X', ' (Quotex FX)')}
+                  {selectedPair.includes('=X') ? selectedPair.replace('=X', ' (FX)') : `${selectedPair.replace('USDT', '/USDT')} (Binance)`}
                 </div>
               </div>
 
@@ -378,12 +384,12 @@ export default function App() {
 
               <div className="bg-[#151D2A] border border-[#2A3447] rounded-lg p-3">
                 <div className="flex items-center justify-between text-[#9CA3AF] text-xs">
-                  <span>Quotex Stream</span>
+                  <span>Live Stream</span>
                   <Radio className={`w-3.5 h-3.5 ${wsStatus === 'open' ? 'text-[#10B981]' : wsStatus === 'connecting' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`} />
                 </div>
                 <div className={`font-mono text-sm font-bold mt-1 truncate ${wsStatus === 'open' ? 'text-[#10B981]' : wsStatus === 'connecting' ? 'text-[#F59E0B]' : 'text-[#EF4444]'}`}>
                   {wsStatus === 'open'
-                    ? (activeSignal?.feed_source || sniperBacktest?.feed_source || 'Twelve Data Live')
+                    ? (activeSignal?.feed_source || sniperBacktest?.feed_source || 'Binance Live WS')
                     : wsStatus === 'connecting'
                     ? 'Connecting'
                     : 'Offline'}
@@ -433,7 +439,7 @@ export default function App() {
                 <span>{isGeneratingSignal ? 'Analyzing Confluence...' : 'Get Signal Now (Instant)'}</span>
               </button>
 
-              {/* Train All Quotex FX Button */}
+              {/* Train All Binance AI Button */}
               <button
                 onClick={handleTrainPrimaryFx}
                 disabled={isTrainingFx}
@@ -442,8 +448,8 @@ export default function App() {
                 <Cpu className={`w-3.5 h-3.5 ${isTrainingFx ? 'animate-spin text-[#10B981]' : ''}`} />
                 <span>
                   {isTrainingFx
-                    ? 'Training All 6 Sniper Models...'
-                    : 'Train All Quotex (Sniper 1m+5m)'}
+                    ? 'Training All 10 Binance Models...'
+                    : 'Train All Binance AI (25k Bars)'}
                 </span>
               </button>
 
@@ -538,7 +544,9 @@ export default function App() {
                   <div className="space-y-2 text-[#9CA3AF] bg-[#0B0E14] p-3 rounded-lg border border-[#2A3447]">
                     <div className="flex justify-between">
                       <span>Asset:</span>
-                      <span className="text-white font-bold">{selectedPair.replace('=X',' (Quotex FX)')}</span>
+                      <span className="text-white font-bold">
+                        {selectedPair.includes('=X') ? selectedPair.replace('=X', ' (FX)') : `${selectedPair.replace('USDT', '/USDT')} (Binance)`}
+                      </span>
                     </div>
                     <div className="flex justify-between">
                       <span>Entry Level:</span>

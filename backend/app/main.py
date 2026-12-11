@@ -41,8 +41,20 @@ async def lifespan(app: FastAPI):
     # Start the autonomous paper trading loop
     paper_trader_task = asyncio.create_task(start_paper_trading_loop())
 
-    # Start the Quotex-Grade Real-Time Live Streamer (1s tick, all 6 pairs)
+    # Start the Quotex-Grade Real-Time Live Streamer (1s tick, all 5 Binance + 3 FX pairs)
     live_streamer_task = asyncio.create_task(live_streamer.start())
+
+    # Preload 1m Binance models in background so first Get Signal click is < 1s
+    async def _preload_models():
+        try:
+            from app.ml.predictor import predictor
+            for p in ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"]:
+                if predictor.model_exists(p, "1m"):
+                    await asyncio.to_thread(predictor.load_artifact, p, "1m")
+        except Exception:
+            pass
+
+    asyncio.create_task(_preload_models())
 
     yield
 

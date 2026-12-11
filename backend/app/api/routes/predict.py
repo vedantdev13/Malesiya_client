@@ -43,10 +43,49 @@ async def _bg_sync_candles(pair: str, timeframe: str, candles: List[Dict[str, An
         pass
 
 
+PRIORITY_CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"]
 PRIORITY_FOREX_PAIRS = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
-PRIORITY_CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
 _BACKTEST_CACHE: Dict[str, Dict[str, Any]] = {}
-_BACKTEST_TTL = 60.0  # 60s cache to avoid burning Twelve Data rate limit
+_BACKTEST_TTL = 60.0  # 60s cache
+
+
+def _merge_live_ws_candle(
+    candles: List[Dict[str, Any]], pair: str, timeframe: str
+) -> List[Dict[str, Any]]:
+    """
+    Merge real-time Binance WebSocket forming candle (with live taker_buy_base_asset_volume)
+    onto the end of REST candles without duplicate timestamps.
+    """
+    try:
+        from app.services.live_streamer import live_streamer
+        live_c = live_streamer.get_live_candle(pair, timeframe)
+        if not live_c or not candles:
+            return candles
+
+        live_time = int(live_c["time"])
+        last_time = int(candles[-1].get("time") or 0)
+        merged = list(candles)
+        ws_bar = {
+            "timestamp": live_c["timestamp"],
+            "time": live_time,
+            "open": live_c["open"],
+            "high": max(live_c["high"], live_c["close"]),
+            "low": min(live_c["low"], live_c["close"]),
+            "close": live_c["close"],
+            "volume": live_c.get("volume", 0.0),
+            "taker_buy_base_asset_volume": live_c.get("taker_buy_base_asset_volume", 0.0),
+        }
+        if last_time == live_time:
+            # Prefer non-zero WebSocket volume/taker buy volume over cached snapshot
+            if ws_bar["volume"] <= 0 and merged[-1].get("volume", 0.0) > 0:
+                ws_bar["volume"] = merged[-1]["volume"]
+                ws_bar["taker_buy_base_asset_volume"] = merged[-1].get("taker_buy_base_asset_volume", 0.0)
+            merged[-1] = ws_bar
+        elif live_time > last_time:
+            merged.append(ws_bar)
+        return merged
+    except Exception:
+        return candles
 
 
 async def _train_single_suite_pair(pair: str, timeframe: str, limit: int) -> Dict[str, Any]:
@@ -82,33 +121,33 @@ async def _train_single_suite_pair(pair: str, timeframe: str, limit: int) -> Dic
     }
 
 
+@router.post("/train-all-binance")
 @router.post("/train-all-quotex")
 async def train_all_quotex_endpoint() -> Dict[str, Any]:
     """
-    Train all 6 dedicated Sniper models (1m & 5m for EURUSD=X, GBPUSD=X, USDJPY=X)
-    using up to 5,000 institutional bars from Twelve Data per pair/timeframe,
-    with Eshank's strict dataset purification rules (|move| >= 0.30*ATR, ADX >= 20,
-    body_ratio >= 0.50, 06:00-19:00 UTC) and 80/20 walk-forward calibration.
+    Train all 10 Binance AI models (1m & 5m for BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT)
+    using 25,000 institutional klines per pair/timeframe (with taker_buy_base_asset_volume)
+    and 0.20 * ATR(14) label noise purification.
     """
     t0 = time.time()
     results = []
     total_candles = 0
 
     for tf in ["1m", "5m"]:
-        for p in PRIORITY_FOREX_PAIRS:
+        for p in PRIORITY_CRYPTO_PAIRS:
             try:
-                r = await _train_single_suite_pair(p, tf, limit=5000)
+                r = await _train_single_suite_pair(p, tf, limit=25000)
                 results.append({"status": "success", **r})
                 total_candles += r["candles_used"]
             except Exception as e:
-                logger.error(f"Quotex Sniper training failed for {p} {tf}: {e}")
+                logger.error(f"Binance AI training failed for {p} {tf}: {e}")
                 results.append({"status": "failed", "pair": p, "timeframe": tf, "error": str(e)})
 
     elapsed = time.time() - t0
     _BACKTEST_CACHE.clear()
     return {
         "status": "success",
-        "message": f"Trained 6 Quotex Sniper Models (1m & 5m) on {total_candles:,} institutional bars in {elapsed:.1f}s",
+        "message": f"Trained 10 Binance AI Models (1m & 5m) on {total_candles:,} institutional bars in {elapsed:.1f}s",
         "total_candles": total_candles,
         "models_trained": sum(1 for r in results if r["status"] == "success"),
         "elapsed_seconds": round(elapsed, 2),
@@ -290,25 +329,27 @@ async def train_model_endpoint(
 
 @router.get("/signal", response_model=SignalResponse)
 async def get_trading_signal(
-    pair: str = Query(default="EURUSD=X", description="Asset pair e.g. EURUSD=X"),
+    pair: str = Query(default="BTCUSDT", description="Asset pair e.g. BTCUSDT, ETHUSDT"),
     timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
     confidence_threshold: float = Query(
-        default=0.75, ge=0.5, le=0.98, description="Confidence threshold for UP/DOWN signal (default 0.75 Active Sniper)"
+        default=0.75, ge=0.5, le=0.98, description="Confidence threshold (always emits highest-probability direction)"
     ),
     db: AsyncSession = Depends(get_db),
 ) -> Any:
     """
-    Quotex-calibrated instantaneous (< 1s) signal inference:
-    Fetch latest real candles, extract features, compute binary momentum confluence,
-    evaluate active UP (CALL) or DOWN (PUT) setup with exact next-candle entry timing,
-    and persist & broadcast the signal.
+    Always-Predict (< 1s) Binance AI signal inference:
+    Fetch latest real candles, merge live WebSocket taker buy pressure (iloc[-1]),
+    evaluate ensemble on completed candle features (iloc[-2]),
+    and immediately emit UP (CALL) or DOWN (PUT) with exact next-candle countdown.
     """
     norm_pair = market_data_service.normalize_pair(pair)
+    is_forex = market_data_service.is_forex(norm_pair)
 
-    # Auto-train dedicated Sniper model on up to 5000 real bars with 1-bar next-candle horizon if none exists yet
+    # Auto-train dedicated model if none exists yet (25,000 bars for Binance, 5,000 for FX)
     if not predictor.model_exists(norm_pair, timeframe):
+        train_limit = 5000 if is_forex else 25000
         fetched_train = await market_data_service.fetch_candles(
-            pair=norm_pair, timeframe=timeframe, limit=5000
+            pair=norm_pair, timeframe=timeframe, limit=train_limit
         )
         if fetched_train:
             asyncio.create_task(_bg_sync_candles(norm_pair, timeframe, fetched_train[-500:]))
@@ -323,11 +364,12 @@ async def get_trading_signal(
             )
             predictor.load_model(norm_pair, timeframe, force_reload=True)
 
-    # Fetch latest real candles directly from institutional feed (15s shared cache)
+    # Fetch latest candles + inject real-time WebSocket candle for iloc[-1] order flow
     fetched_recent = await market_data_service.fetch_candles(
         pair=norm_pair, timeframe=timeframe, limit=120
     )
     if fetched_recent and len(fetched_recent) >= 60:
+        fetched_recent = _merge_live_ws_candle(fetched_recent, norm_pair, timeframe)
         asyncio.create_task(_bg_sync_candles(norm_pair, timeframe, fetched_recent[-100:]))
         df = pd.DataFrame(fetched_recent)
     else:
@@ -366,7 +408,8 @@ async def get_trading_signal(
 
     try:
         features_df = extract_features(df)
-        pred = predictor.predict_signal(
+        pred = await asyncio.to_thread(
+            predictor.predict_signal,
             features_df=features_df,
             pair=norm_pair,
             timeframe=timeframe,
@@ -396,36 +439,30 @@ async def get_trading_signal(
     )
 
     from app.services.data_fetcher import data_fetcher
-    feed_source = data_fetcher.get_feed_source(norm_pair)
+    from app.services.live_streamer import live_streamer
+    ws_state = live_streamer.states.get(norm_pair)
+    feed_source = ws_state.source if (ws_state and ws_state.source) else data_fetcher.get_feed_source(norm_pair)
     bt_key = f"{norm_pair}:{timeframe}:{confidence_threshold:.2f}"
     bt_cache = _BACKTEST_CACHE.get(bt_key)
-    if not bt_cache or (time.monotonic() - bt_cache["ts"]) >= _BACKTEST_TTL:
-        try:
-            bt_eval = predictor.evaluate_sniper_backtest(
-                features_df=features_df,
-                pair=norm_pair,
-                timeframe=timeframe,
-                eval_bars=min(300, max(10, len(features_df) - 1)),
-                confidence_threshold=confidence_threshold,
-            )
-            _BACKTEST_CACHE[bt_key] = {"ts": time.monotonic(), "data": bt_eval}
-            bt_cache = _BACKTEST_CACHE[bt_key]
-        except Exception:
-            bt_cache = None
-
     bt_data = bt_cache["data"] if bt_cache else {}
     bt_win_rate = bt_data.get("sniper_win_rate")
     bt_trades = bt_data.get("sniper_trades_count")
-    if (not bt_trades) and isinstance(bt_data.get("walk_forward_oos"), dict):
-        wf_thresholds = bt_data["walk_forward_oos"].get("thresholds", {})
-        th_key = f"{confidence_threshold:.2f}" if f"{confidence_threshold:.2f}" in wf_thresholds else ("0.85" if "0.85" in wf_thresholds else (list(wf_thresholds.keys())[0] if wf_thresholds else ""))
-        wf_th = wf_thresholds.get(th_key, {})
-        if wf_th.get("sniper_trades", 0) > 0:
-            bt_win_rate = wf_th["sniper_win_rate"]
-            bt_trades = wf_th["sniper_trades"]
-        elif wf_th.get("trades", 0) > 0:
-            bt_win_rate = wf_th["win_rate"]
-            bt_trades = wf_th["trades"]
+    if not bt_trades:
+        try:
+            artifact = predictor.load_artifact(norm_pair, timeframe)
+            wf_oos = artifact.get("metrics", {}).get("live_oos", {})
+            pur_oos = artifact.get("metrics", {}).get("purified_test", {})
+            wf_thresholds = wf_oos.get("thresholds", {})
+            th_key = f"{confidence_threshold:.2f}" if f"{confidence_threshold:.2f}" in wf_thresholds else ("0.65" if "0.65" in wf_thresholds else "")
+            wf_th = wf_thresholds.get(th_key, {}) if th_key else {}
+            if wf_th.get("trades", 0) > 0:
+                bt_win_rate = wf_th["win_rate"]
+                bt_trades = wf_th["trades"]
+            elif pur_oos.get("base_accuracy"):
+                bt_win_rate = round(float(pur_oos["base_accuracy"]) * 100.0, 2)
+                bt_trades = int(pur_oos.get("total_rows", 0))
+        except Exception:
+            pass
 
     # Attach dynamic binary confluence fields
     signal_record.next_candle_entry_in_sec = pred.get("next_candle_entry_in_sec")
@@ -491,10 +528,10 @@ async def get_trading_signal(
 
 @router.get("/backtest")
 async def get_sniper_backtest(
-    pair: str = Query(default="EURUSD=X", description="Asset pair e.g. EURUSD=X"),
+    pair: str = Query(default="BTCUSDT", description="Asset pair e.g. BTCUSDT"),
     timeframe: str = Query(default="1m", description="Candle timeframe e.g. 1m, 5m"),
     confidence_threshold: float = Query(
-        default=0.75, ge=0.5, le=0.98, description="Sniper confidence threshold (default 0.75)"
+        default=0.75, ge=0.5, le=0.98, description="Confidence threshold (default 0.75)"
     ),
     eval_bars: int = Query(default=300, ge=30, le=1000, description="Recent closed candles to evaluate"),
     db: AsyncSession = Depends(get_db),
@@ -584,8 +621,13 @@ async def get_sniper_backtest(
     return bt_result
 
 
-PAIRS_TO_SCAN = ["EURUSD=X", "GBPUSD=X", "USDJPY=X"]
+PAIRS_TO_SCAN = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT"]
 PAIR_LABELS = {
+    "BTCUSDT": "BTC/USDT",
+    "ETHUSDT": "ETH/USDT",
+    "SOLUSDT": "SOL/USDT",
+    "XRPUSDT": "XRP/USDT",
+    "BNBUSDT": "BNB/USDT",
     "EURUSD=X": "EUR/USD",
     "GBPUSD=X": "GBP/USD",
     "USDJPY=X": "USD/JPY",
